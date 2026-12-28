@@ -49,6 +49,9 @@ $exe = Join-Path $folder 'never-sleep.exe'
 $settingsBefore = SettingsState
 New-Item -ItemType Directory $root | Out-Null
 $env:RUNE_PREFS_DIR = Join-Path $root 'preferences'
+$prefs = Join-Path $env:RUNE_PREFS_DIR 'never-sleep-windows\prefs.json'
+New-Item -ItemType Directory (Split-Path $prefs) | Out-Null
+'{"check_updates":false}' | Set-Content $prefs -Encoding utf8NoBOM
 try {
     Check 'installs without administrator rights' ((Install) -eq 0 -and (Test-Path $exe) -and (Test-Path $uninstallKey))
     $target = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut).TargetPath

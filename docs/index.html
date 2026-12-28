@@ -5,11 +5,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>Never Sleep for Windows: keeps your PC awake while it's plugged in</title>
-<meta name="description" content="A small, free and open source app that keeps your Windows 11 PC awake while it's plugged in, and steps aside on battery.">
+<meta name="description" content="A small, free and open source app that keeps your Windows 11 PC awake while it's plugged in, and steps aside on battery unless you choose Appear active.">
 <link rel="canonical" href="https://ilteo285.github.io/never-sleep-windows/">
 <meta property="og:type" content="website">
 <meta property="og:title" content="Never Sleep for Windows">
-<meta property="og:description" content="Keeps your PC awake while it's plugged in. Steps aside when it isn't. Free and open source.">
+<meta property="og:description" content="Keeps your PC awake while it's plugged in. Steps aside when it isn't, unless you choose Appear active. Free and open source.">
 <meta property="og:url" content="https://ilteo285.github.io/never-sleep-windows/">
 <meta property="og:image" content="https://ilteo285.github.io/never-sleep-windows/images/hero.png">
 <meta property="og:image:alt" content="The Never Sleep window in dark and light">
@@ -107,18 +107,18 @@ footer { border-top: 1px solid var(--line); padding-block: var(--s5) var(--s7); 
   <div class="hero wrap">
     <div class="pitch">
       <h1>Plugged in.<br>Wide awake.</h1>
-      <p class="lead">Never Sleep keeps your PC running through the long build, the big download and the overnight render. Pull the plug, and it steps aside to save your battery.</p>
+      <p class="lead">Never Sleep keeps your PC running through the long build, the big download and the overnight render. Pull the plug, and it steps aside to save your battery, unless you turn on <a href="#appear-active">Appear active</a>.</p>
       <a class="button primary" href="https://github.com/IlTeo285/never-sleep-windows/releases/latest">Download for Windows 11</a>
       <p class="small muted">Free and open source. For x64 PCs. No administrator rights needed.<br>The installer isn't code-signed yet, so Windows SmartScreen may warn you.</p>
     </div>
     <div class="preview" id="preview">
       <picture class="power">
         <source srcset="images/active-dark.png" media="(prefers-color-scheme: dark)">
-        <img src="images/active-light.png" width="920" height="1440" alt="The Never Sleep window. Status: Keeping your PC awake, power adapter connected.">
+        <img src="images/active-light.png" width="920" height="1584" alt="The Never Sleep window. Status: Keeping your PC awake, power adapter connected.">
       </picture>
       <picture class="battery">
         <source srcset="images/battery-dark.png" media="(prefers-color-scheme: dark)">
-        <img src="images/battery-light.png" width="920" height="1440" alt="The Never Sleep window. Status: Ready when you plug in, running on battery.">
+        <img src="images/battery-light.png" width="920" height="1584" alt="The Never Sleep window. Status: Ready when you plug in, running on battery.">
       </picture>
       <button class="button plug" id="plug" type="button" hidden>Pull the plug</button>
       <p class="small muted" id="state" role="status">Plugged in: your PC stays awake.</p>
@@ -128,15 +128,16 @@ footer { border-top: 1px solid var(--line); padding-block: var(--s5) var(--s7); 
   <section id="options" aria-labelledby="options-title">
     <div class="wrap split">
       <div>
-        <h2 id="options-title">Five switches. That's the whole app.</h2>
-        <p class="muted">Set it once and close the window. It keeps running in the notification area: a sun means your PC is being kept awake, an empty ring means it isn't.</p>
+        <h2 id="options-title">Six switches. That's the whole app.</h2>
+        <p class="muted">Set it once and close the window. It keeps running in the notification area. A green check means Appear active is working, a sun means your PC is being kept awake, and an empty ring means it isn't.</p>
       </div>
       <div class="rows">
         <div><h3>Keep awake on power</h3><p>Prevents automatic sleep while you're plugged in. Pauses on battery and resumes when you reconnect.</p></div>
         <div><h3>Keep display awake</h3><p>Keeps the screen on too, while your PC is being kept awake.</p></div>
-        <div><h3>Appear active</h3><p>Helps chat apps keep showing you as available. It's off by default, and <a href="#appear-active">worth reading about first</a>.</p></div>
+        <div><h3>Appear active</h3><p>Helps chat apps keep showing you as available, and keeps your PC awake, also on battery down to 20%. It's off by default, and <a href="#appear-active">worth reading about first</a>.</p></div>
         <div><h3>Start with Windows</h3><p>Opens quietly in the notification area when you sign in.</p></div>
         <div><h3>Show in taskbar</h3><p>Turn it off to use only the notification area.</p></div>
+        <div><h3>Check for updates</h3><p>Asks GitHub for a new version once a day, and downloads it only if you confirm. Turn it off and the app never goes online.</p></div>
       </div>
     </div>
   </section>
@@ -146,6 +147,7 @@ footer { border-top: 1px solid var(--line); padding-block: var(--s5) var(--s7); 
       <div><h2 id="active-title">Before you turn on Appear active</h2></div>
       <div class="prose">
         <p>After about 50 seconds without input, it sends Windows a mouse movement of zero pixels. No key presses, and your pointer stays where it is.</p>
+        <p><strong>It also works on battery, and uses it.</strong> It keeps the PC and the screen on until 20% charge, then waits until you plug in. It also pauses while the PC is locked.</p>
         <p><strong>Windows counts that as activity, so your PC may not lock by itself.</strong> Press Windows+L when you walk away. On a work PC, check that your company allows it.</p>
         <p class="muted">An "available" status isn't guaranteed, and it hasn't been confirmed with Teams yet. If you try it, <a href="https://github.com/IlTeo285/never-sleep-windows/issues">tell us how it went</a>.</p>
       </div>
@@ -156,11 +158,11 @@ footer { border-top: 1px solid var(--line); padding-block: var(--s5) var(--s7); 
     <div class="wrap split">
       <div><h2 id="questions-title">Good questions</h2></div>
       <div>
-        <details><summary>Does it change my power settings?</summary><p>No. It asks Windows to stay awake with a power request, and releases it when you unplug, turn it off or quit. If the app crashes, Windows releases it. You can see the request by running <code>powercfg /requests</code> as administrator.</p></details>
+        <details><summary>Does it change my power settings?</summary><p>No. It asks Windows to stay awake with a power request, and releases it when you unplug, turn it off or quit. Appear active keeps it on battery until 20% charge. If the app crashes, Windows releases it. You can see the request by running <code>powercfg /requests</code> as administrator.</p></details>
         <details><summary>Can I still put my PC to sleep?</summary><p>Yes. Choosing Sleep, shutting down and pressing the power button always work.</p></details>
         <details><summary>What happens when I close a laptop's lid?</summary><p>Whatever Windows is set to do. Never Sleep doesn't change it.</p></details>
-        <details><summary>Does it collect any data?</summary><p>No. There is no account and no telemetry, and your settings stay on your PC.</p></details>
-        <details><summary>How well tested is it?</summary><p>It's an early release, developed on a desktop PC. Laptops, battery changes, Modern Standby and UPS units have only been covered by simulated tests, so reports from real ones are very welcome. Windows 10 and ARM64 aren't supported. The <a href="https://github.com/IlTeo285/never-sleep-windows/blob/main/docs/guide.md">user guide</a> lists every known limit.</p></details>
+        <details><summary>Does it collect any data?</summary><p>No. There is no account and no telemetry, and your settings stay on your PC. The app only goes online to check for updates and to download one you confirmed. GitHub then sees your IP address and the app's version. You can turn this off.</p></details>
+        <details><summary>How well tested is it?</summary><p>It's an early release, developed on a desktop PC. Laptops, battery changes, Appear active on battery, Modern Standby and UPS units have only been covered by simulated tests, so reports from real ones are very welcome. Windows 10 and ARM64 aren't supported. The <a href="https://github.com/IlTeo285/never-sleep-windows/blob/main/docs/guide.md">user guide</a> lists every known limit.</p></details>
       </div>
     </div>
   </section>

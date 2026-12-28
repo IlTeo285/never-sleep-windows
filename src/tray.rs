@@ -24,8 +24,9 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETFOCUS,
-    NIM_SETVERSION, NIN_SELECT, NOTIFY_ICON_MESSAGE, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIIF_NOSOUND,
+    NIIF_RESPECT_QUIET_TIME, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETFOCUS, NIM_SETVERSION,
+    NIN_BALLOONUSERCLICK, NIN_SELECT, NOTIFY_ICON_MESSAGE, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
     Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -49,6 +50,8 @@ const CALLBACK: u32 = WM_APP + 1;
 const UPDATE: u32 = WM_APP + 2;
 /// The `Tray` was dropped.
 const STOP: u32 = WM_APP + 3;
+/// There is a message for the user.
+const NOTIFY: u32 = WM_APP + 4;
 /// `NIN_KEYSELECT` in shellapi.h: the icon was chosen with the keyboard.
 const KEY_SELECT: u32 = NIN_SELECT + 1;
 
@@ -97,47 +100,86 @@ pub enum MenuEntry {
     Separator,
 }
 
+/// What the icon shows. The order is that of `WindowsShell::icons`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    /// The PC may sleep.
+    Ring,
+    /// The PC is kept awake.
+    Sun,
+    /// The PC is kept awake, and Appear active works.
+    Check,
+}
+
+/// Whether each option of the menu is on.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Options {
+    pub enabled: bool,
+    pub display: bool,
+    pub appear_active: bool,
+    pub startup: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrayView {
     pub tooltip: String,
-    pub active: bool,
+    pub mark: Mark,
     pub menu: Vec<MenuEntry>,
 }
 
+/// `update` is the version to offer. Its entry only opens the window, where the
+/// user can confirm.
 pub fn build_view(
     texts: &Texts,
     status: &str,
-    active: bool,
-    enabled: bool,
-    display: bool,
-    appear_active: bool,
-    startup: bool,
+    mark: Mark,
+    options: &Options,
+    update: Option<&str>,
 ) -> TrayView {
     let item = |action, text: &str, checked| MenuEntry::Item {
         action,
         text: text.to_owned(),
         checked,
     };
+    let Options {
+        enabled,
+        display,
+        appear_active,
+        startup,
+    } = *options;
+    let mut menu = vec![
+        MenuEntry::Label(status.to_owned()),
+        MenuEntry::Separator,
+        item(Action::Open, texts.menu_open, false),
+    ];
+    if let Some(version) = update {
+        menu.push(item(Action::Open, &fill(texts.menu_update, version), false));
+    }
+    menu.extend([
+        MenuEntry::Separator,
+        item(Action::SetEnabled(!enabled), texts.enabled_title, enabled),
+        item(Action::SetDisplay(!display), texts.display_title, display),
+        item(
+            Action::SetAppearActive(!appear_active),
+            texts.active_title,
+            appear_active,
+        ),
+        item(Action::SetStartup(!startup), texts.startup_title, startup),
+        MenuEntry::Separator,
+        item(Action::Quit, texts.menu_quit, false),
+    ]);
     TrayView {
         tooltip: fill(texts.tooltip, status),
-        active,
-        menu: vec![
-            MenuEntry::Label(status.to_owned()),
-            MenuEntry::Separator,
-            item(Action::Open, texts.menu_open, false),
-            MenuEntry::Separator,
-            item(Action::SetEnabled(!enabled), texts.enabled_title, enabled),
-            item(Action::SetDisplay(!display), texts.display_title, display),
-            item(
-                Action::SetAppearActive(!appear_active),
-                texts.active_title,
-                appear_active,
-            ),
-            item(Action::SetStartup(!startup), texts.startup_title, startup),
-            MenuEntry::Separator,
-            item(Action::Quit, texts.menu_quit, false),
-        ],
+        mark,
+        menu,
     }
+}
+
+/// A notification next to the taskbar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Message {
+    title: String,
+    text: String,
 }
 
 /// How far the wanted view got.
@@ -157,6 +199,8 @@ struct Shared {
     /// Whether the shell shows it.
     applied: bool,
     pending_since: Option<Instant>,
+    /// Shown once, unlike the view, which is repeated.
+    message: Option<Message>,
 }
 
 impl Shared {
@@ -165,6 +209,7 @@ impl Shared {
             view,
             applied: false,
             pending_since: None,
+            message: None,
         }
     }
 
@@ -203,17 +248,17 @@ fn deliver(shared: &Mutex<Shared>, view: TrayView, now: Instant, post: impl FnOn
     delivery
 }
 
-/// A sun while protection is active, an empty ring otherwise: the shapes differ,
-/// not only the colors, and a dark edge keeps both readable on a light taskbar.
+/// The shapes differ, not only the colors, and a dark edge keeps them readable on
+/// a light taskbar. The check mark is dark too: white would hardly show on green.
 /// Straight alpha, `size` pixels square.
-pub fn icon_rgba(active: bool, size: u32) -> Vec<u8> {
+pub fn icon_rgba(mark: Mark, size: u32) -> Vec<u8> {
     /// Samples per pixel side, for smooth edges.
     const SAMPLES: u32 = 4;
     const EDGE: [u8; 3] = [0x20, 0x20, 0x20];
-    let fill = if active {
-        [0xFF, 0xA0, 0x00]
-    } else {
-        [0x9A, 0x9A, 0x9A]
+    let fill = match mark {
+        Mark::Ring => [0x9A, 0x9A, 0x9A],
+        Mark::Sun => [0xFF, 0xA0, 0x00],
+        Mark::Check => [0x34, 0xC7, 0x59],
     };
     let center = size as f32 / 2.0;
     let edge = (size as f32 / 16.0).max(1.0);
@@ -225,13 +270,11 @@ pub fn icon_rgba(active: bool, size: u32) -> Vec<u8> {
             let mut sum = [0_u32; 3];
             let mut covered = 0_u32;
             for sample in 0..SAMPLES * SAMPLES {
-                let distance = shape_distance(
-                    active,
-                    center - edge,
-                    offset(x, sample % SAMPLES),
-                    offset(y, sample / SAMPLES),
-                );
-                let color = if distance <= 0.0 {
+                let radius = center - edge;
+                let (x, y) = (offset(x, sample % SAMPLES), offset(y, sample / SAMPLES));
+                let distance = shape_distance(mark, radius, x, y);
+                let in_check = mark == Mark::Check && check_distance(radius, x, y) <= 0.0;
+                let color = if distance <= 0.0 && !in_check {
                     fill
                 } else if distance <= edge {
                     EDGE
@@ -252,13 +295,17 @@ pub fn icon_rgba(active: bool, size: u32) -> Vec<u8> {
 
 /// Distance from a point, relative to the center, to the edge of the shape that
 /// reaches `radius`. Negative inside.
-fn shape_distance(active: bool, radius: f32, x: f32, y: f32) -> f32 {
+fn shape_distance(mark: Mark, radius: f32, x: f32, y: f32) -> f32 {
     use std::f32::consts::FRAC_PI_4;
 
     let from_center = x.hypot(y);
-    if !active {
-        let half_width = radius * 0.17;
-        return (from_center - (radius - half_width)).abs() - half_width;
+    match mark {
+        Mark::Ring => {
+            let half_width = radius * 0.17;
+            return (from_center - (radius - half_width)).abs() - half_width;
+        }
+        Mark::Check => return from_center - radius,
+        Mark::Sun => {}
     }
     let disc = from_center - radius * 0.52;
     // Eight equal rays, so measure from the nearest one as if it lay on the axis.
@@ -268,6 +315,25 @@ fn shape_distance(active: bool, radius: f32, x: f32, y: f32) -> f32 {
     let half_width = radius * 0.1;
     let nearest = along.clamp(radius * 0.8, radius - half_width);
     disc.min((along - nearest).hypot(across) - half_width)
+}
+
+/// Like `shape_distance`, to the check mark on a disc of this radius.
+fn check_distance(radius: f32, x: f32, y: f32) -> f32 {
+    /// Its corners, in units of the radius. Down is positive.
+    const START: (f32, f32) = (-0.5, 0.05);
+    const LOW: (f32, f32) = (-0.15, 0.4);
+    const END: (f32, f32) = (0.5, -0.35);
+    let point = (x / radius, y / radius);
+    let nearest = segment_distance(point, START, LOW).min(segment_distance(point, LOW, END));
+    (nearest - 0.14) * radius
+}
+
+fn segment_distance(point: (f32, f32), from: (f32, f32), to: (f32, f32)) -> f32 {
+    let (along_x, along_y) = (to.0 - from.0, to.1 - from.1);
+    let (x, y) = (point.0 - from.0, point.1 - from.1);
+    let length_squared = along_x * along_x + along_y * along_y;
+    let part = ((x * along_x + y * along_y) / length_squared).clamp(0.0, 1.0);
+    (x - part * along_x).hypot(y - part * along_y)
 }
 
 /// The tray window of this process, or zero. `remove_icon` needs nothing else.
@@ -316,6 +382,13 @@ impl Tray {
         deliver(&self.shared, view, Instant::now(), || self.post(UPDATE))
     }
 
+    /// Shows a silent notification, at most once. If that fails, the window and
+    /// the menu still tell the same.
+    pub fn notify(&self, title: String, text: String) {
+        lock(&self.shared).message = Some(Message { title, text });
+        self.post(NOTIFY);
+    }
+
     fn post(&self, message: u32) {
         // SAFETY: passes no pointers; if the window is gone the call only fails.
         unsafe { PostMessageW(self.window as HWND, message, 0, 0) };
@@ -341,8 +414,8 @@ fn last_error() -> u32 {
 struct Icon(HICON);
 
 impl Icon {
-    fn new(active: bool, size: u32) -> Result<Self, u32> {
-        let mut bgra = icon_rgba(active, size);
+    fn new(mark: Mark, size: u32) -> Result<Self, u32> {
+        let mut bgra = icon_rgba(mark, size);
         for pixel in bgra.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
         }
@@ -379,13 +452,23 @@ impl Drop for Icon {
 trait Shell {
     fn add(&self, window: HWND, view: &TrayView) -> bool;
     fn change(&self, window: HWND, view: &TrayView) -> bool;
+    fn inform(&self, window: HWND, message: &Message);
     /// Starts or stops the timer that sends `WM_TIMER`.
     fn set_timer(&self, window: HWND, on: bool) -> bool;
 }
 
 struct WindowsShell {
-    /// Inactive, active.
-    icons: [Icon; 2],
+    /// In the order of `Mark`.
+    icons: [Icon; 3],
+}
+
+/// Fills a field of a request. What doesn't fit is cut, and the last unit stays
+/// zero.
+fn write_text(field: &mut [u16], text: &str) {
+    let room = field.len() - 1;
+    for (slot, unit) in field[..room].iter_mut().zip(text.encode_utf16()) {
+        *slot = unit;
+    }
 }
 
 impl WindowsShell {
@@ -393,15 +476,8 @@ impl WindowsShell {
         let mut data = icon_data(window);
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         data.uCallbackMessage = CALLBACK;
-        data.hIcon = self.icons[usize::from(view.active)].0;
-        // The last unit stays zero.
-        let room = data.szTip.len() - 1;
-        for (slot, unit) in data.szTip[..room]
-            .iter_mut()
-            .zip(view.tooltip.encode_utf16())
-        {
-            *slot = unit;
-        }
+        data.hIcon = self.icons[view.mark as usize].0;
+        write_text(&mut data.szTip, &view.tooltip);
         // SAFETY: the data is initialized and its icon is alive.
         unsafe { Shell_NotifyIconW(message, &data) != 0 }
     }
@@ -419,6 +495,16 @@ impl Shell for WindowsShell {
 
     fn change(&self, window: HWND, view: &TrayView) -> bool {
         self.notify(window, NIM_MODIFY, view)
+    }
+
+    fn inform(&self, window: HWND, message: &Message) {
+        let mut data = icon_data(window);
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
+        write_text(&mut data.szInfoTitle, &message.title);
+        write_text(&mut data.szInfo, &message.text);
+        // SAFETY: the data is initialized; a missing icon only fails the call.
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
     }
 
     fn set_timer(&self, window: HWND, on: bool) -> bool {
@@ -498,7 +584,11 @@ impl Context {
             shared,
             on_event,
             shell: Box::new(WindowsShell {
-                icons: [Icon::new(false, size)?, Icon::new(true, size)?],
+                icons: [
+                    Icon::new(Mark::Ring, size)?,
+                    Icon::new(Mark::Sun, size)?,
+                    Icon::new(Mark::Check, size)?,
+                ],
             }),
             taskbar_created,
             retries: Cell::new(0),
@@ -542,6 +632,14 @@ impl Context {
         done
     }
 
+    /// Takes the message, so that it is never shown again.
+    fn inform(&self, window: HWND) {
+        let message = lock(&self.shared).message.take();
+        if let Some(message) = message {
+            self.shell.inform(window, &message);
+        }
+    }
+
     fn show_menu(&self, window: HWND, x: i32, y: i32) {
         if self.menu_open.replace(true) {
             return;
@@ -559,7 +657,9 @@ impl Context {
     fn handle(&self, window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
         match message {
             CALLBACK => match (l as u32) & 0xFFFF {
-                NIN_SELECT | KEY_SELECT => self.emit(TrayEvent::Action(Action::Open)),
+                NIN_SELECT | KEY_SELECT | NIN_BALLOONUSERCLICK => {
+                    self.emit(TrayEvent::Action(Action::Open));
+                }
                 WM_CONTEXTMENU => {
                     // Signed: a display can be left of or above the main one.
                     let (x, y) = (w as u16 as i16, (w >> 16) as u16 as i16);
@@ -568,6 +668,7 @@ impl Context {
                 _ => {}
             },
             UPDATE => self.change(window),
+            NOTIFY => self.inform(window),
             WM_TIMER => self.add(window),
             WM_POWERBROADCAST => {
                 // `power::on_resume` hears about sleep, even without a tray.
@@ -751,38 +852,41 @@ mod tests {
         for bits in 0..16 {
             let (enabled, display) = (bits & 1 != 0, bits & 2 != 0);
             let (appear_active, startup) = (bits & 4 != 0, bits & 8 != 0);
-            let view = build_view(
-                texts,
-                texts.status_active,
-                true,
+            let options = Options {
                 enabled,
                 display,
                 appear_active,
                 startup,
-            );
-            assert_eq!(
-                view.menu,
-                [
-                    MenuEntry::Label("Keeping your PC awake".into()),
-                    MenuEntry::Separator,
-                    item(Action::Open, "Show Never Sleep…", false),
-                    MenuEntry::Separator,
-                    item(Action::SetEnabled(!enabled), "Keep awake on power", enabled),
-                    item(Action::SetDisplay(!display), "Keep display awake", display),
-                    item(
-                        Action::SetAppearActive(!appear_active),
-                        "Appear active",
-                        appear_active
-                    ),
-                    item(Action::SetStartup(!startup), "Start with Windows", startup),
-                    MenuEntry::Separator,
-                    item(Action::Quit, "Quit Never Sleep", false),
-                ]
-            );
+            };
+            let mut expected = vec![
+                MenuEntry::Label("Keeping your PC awake".into()),
+                MenuEntry::Separator,
+                item(Action::Open, "Show Never Sleep…", false),
+                MenuEntry::Separator,
+                item(Action::SetEnabled(!enabled), "Keep awake on power", enabled),
+                item(Action::SetDisplay(!display), "Keep display awake", display),
+                item(
+                    Action::SetAppearActive(!appear_active),
+                    "Appear active",
+                    appear_active,
+                ),
+                item(Action::SetStartup(!startup), "Start with Windows", startup),
+                MenuEntry::Separator,
+                item(Action::Quit, "Quit Never Sleep", false),
+            ];
+            let view = |update| build_view(texts, texts.status_active, Mark::Sun, &options, update);
+            assert_eq!(view(None).menu, expected);
+            // It only opens the window: nothing is downloaded from here.
+            expected.insert(3, item(Action::Open, "Update to 9.9.9…", false));
+            assert_eq!(view(Some("9.9.9")).menu, expected);
         }
-        for (status, active) in [(texts.status_active, true), (texts.status_battery, false)] {
-            let view = build_view(texts, status, active, true, false, false, false);
-            assert_eq!(view.active, active);
+        for (status, mark) in [
+            (texts.status_active, Mark::Sun),
+            (texts.status_appearing, Mark::Check),
+            (texts.status_needs_power, Mark::Ring),
+        ] {
+            let view = build_view(texts, status, mark, &Options::default(), None);
+            assert_eq!(view.mark, mark);
             assert_eq!(view.tooltip, format!("Never Sleep — {status}"));
             assert!(view.tooltip.encode_utf16().count() < 128, "fits the icon");
         }
@@ -791,45 +895,134 @@ mod tests {
     #[test]
     fn icons_differ_in_shape() {
         for size in [16_u32, 20, 24, 32] {
-            let (active, inactive) = (icon_rgba(true, size), icon_rgba(false, size));
+            let [ring, sun, check] = MARKS.map(|mark| icon_rgba(mark, size));
             let pixels = (size * size) as usize;
-            assert_eq!(active.len(), pixels * 4);
-            assert_eq!(inactive.len(), pixels * 4);
-
             let pixel = |icon: &[u8], x: u32, y: u32| -> [u8; 4] {
                 let start = ((y * size + x) * 4) as usize;
                 icon[start..start + 4].try_into().unwrap()
             };
-            let middle = size / 2;
-            assert_eq!(pixel(&active, middle, middle), [0xFF, 0xA0, 0x00, 0xFF]);
-            assert_eq!(pixel(&inactive, middle, middle)[3], 0, "the ring is empty");
-            for icon in [&active, &inactive] {
-                assert_eq!(pixel(icon, 0, 0)[3], 0, "transparent corners");
+            for icon in [&ring, &sun, &check] {
+                assert_eq!(icon.len(), pixels * 4);
+                for (x, y) in [(0, 0), (size - 1, 0), (0, size - 1), (size - 1, size - 1)] {
+                    assert_eq!(pixel(icon, x, y)[3], 0, "transparent corners");
+                }
                 assert!(
                     icon.as_chunks::<4>().0.contains(&[0x20, 0x20, 0x20, 0xFF]),
                     "a dark edge"
                 );
             }
+            let middle = size / 2;
+            assert_eq!(pixel(&sun, middle, middle), [0xFF, 0xA0, 0x00, 0xFF]);
+            assert_eq!(pixel(&ring, middle, middle)[3], 0, "the ring is empty");
+
+            // The check mark's lowest corner, and the disc above the mark.
+            let center = size as f32 / 2.0;
+            let radius = center - (size as f32 / 16.0).max(1.0);
+            let at = |part: f32| (center + part * radius) as u32;
+            let corner = pixel(&check, at(-0.15), at(0.4));
+            assert_eq!(corner, [0x20, 0x20, 0x20, 0xFF], "at {size}");
+            let disc = pixel(&check, middle, at(-0.6));
+            assert_eq!(disc, [0x34, 0xC7, 0x59, 0xFF], "at {size}");
+
             // Alpha alone tells them apart, whatever the colors.
-            let differing = active
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(inactive.as_chunks::<4>().0)
-                .filter(|(a, b)| a[3].abs_diff(b[3]) > 128)
-                .count();
-            assert!(differing * 10 > pixels, "{differing} of {pixels} at {size}");
+            for (name, a, b) in [
+                ("ring, sun", &ring, &sun),
+                ("ring, check", &ring, &check),
+                ("sun, check", &sun, &check),
+            ] {
+                let differing = a
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(b.as_chunks::<4>().0)
+                    .filter(|(a, b)| a[3].abs_diff(b[3]) > 128)
+                    .count();
+                assert!(
+                    differing * 10 > pixels,
+                    "{name}: {differing} of {pixels} at {size}"
+                );
+            }
         }
+    }
+
+    const MARKS: [Mark; 3] = [Mark::Ring, Mark::Sun, Mark::Check];
+
+    #[test]
+    fn marks_match_the_order_of_the_icons() {
+        assert_eq!(MARKS.map(|mark| mark as usize), [0, 1, 2]);
+    }
+
+    /// Draws an icon over an opaque background, each pixel `zoom` times as large.
+    fn draw(sheet: &mut [u8], width: u32, corner: (u32, u32), icon: (Mark, u32), zoom: u32) {
+        let (mark, size) = icon;
+        let rgba = icon_rgba(mark, size);
+        for y in 0..size * zoom {
+            for x in 0..size * zoom {
+                let from = ((y / zoom * size + x / zoom) * 4) as usize;
+                let to = (((corner.1 + y) * width + corner.0 + x) * 4) as usize;
+                let alpha = u32::from(rgba[from + 3]);
+                for channel in 0..3 {
+                    let (over, under) = (rgba[from + channel], sheet[to + channel]);
+                    let mixed = u32::from(over) * alpha + u32::from(under) * (255 - alpha);
+                    sheet[to + channel] = (mixed / 255) as u8;
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "writes a picture of the icons to the temporary folder; run explicitly"]
+    fn export_tray_icons() {
+        const SIZES: [u32; 4] = [16, 20, 24, 32];
+        const ZOOM: u32 = 8;
+        const GAP: u32 = 24;
+        const CELL: u32 = GAP + 32 + GAP + 32 * ZOOM;
+        const HALF: u32 = CELL * 3 + GAP;
+        let width = HALF * 2;
+        let height = GAP + SIZES.iter().map(|size| size * ZOOM + GAP).sum::<u32>();
+        let mut sheet = Vec::with_capacity((width * height * 4) as usize);
+        for _ in 0..height {
+            for x in 0..width {
+                // A dark and a light taskbar.
+                let gray = if x < HALF { 0x1C } else { 0xEE };
+                sheet.extend([gray, gray, gray, 0xFF]);
+            }
+        }
+        for half in [0, HALF] {
+            let mut y = GAP;
+            for size in SIZES {
+                for (column, mark) in (0..).zip(MARKS) {
+                    let x = half + GAP + column * CELL;
+                    draw(&mut sheet, width, (x, y), (mark, size), 1);
+                    let zoomed = (x + 32 + GAP, y);
+                    draw(&mut sheet, width, zoomed, (mark, size), ZOOM);
+                }
+                y += size * ZOOM + GAP;
+            }
+        }
+        let path = std::env::temp_dir().join("never-sleep-tray-icons.png");
+        rune::render::write_png(&path, width, height, &sheet).unwrap();
+        println!("{}", path.display());
     }
 
     fn view() -> TrayView {
         let texts = Language::English.texts();
-        build_view(texts, texts.status_off, false, false, false, false, false)
+        build_view(
+            texts,
+            texts.status_off,
+            Mark::Ring,
+            &Options::default(),
+            None,
+        )
     }
 
     fn active_view() -> TrayView {
         let texts = Language::English.texts();
-        build_view(texts, texts.status_active, true, true, false, false, false)
+        let options = Options {
+            enabled: true,
+            ..Options::default()
+        };
+        build_view(texts, texts.status_active, Mark::Sun, &options, None)
     }
 
     /// A shell whose calls succeed or fail on request.
@@ -840,6 +1033,7 @@ mod tests {
         changes: u32,
         timer: bool,
         shown: Option<TrayView>,
+        messages: Vec<Message>,
     }
 
     #[derive(Clone, Default)]
@@ -862,6 +1056,10 @@ mod tests {
                 state.shown = Some(view.clone());
             }
             state.works
+        }
+
+        fn inform(&self, _: HWND, message: &Message) {
+            self.0.borrow_mut().messages.push(message.clone());
         }
 
         fn set_timer(&self, _: HWND, on: bool) -> bool {
@@ -895,6 +1093,7 @@ mod tests {
         // The upper half carries the icon's id.
         let select = ((ICON_ID << 16) | NIN_SELECT) as LPARAM;
         let key_select = ((ICON_ID << 16) | KEY_SELECT) as LPARAM;
+        let message_click = ((ICON_ID << 16) | NIN_BALLOONUSERCLICK) as LPARAM;
         let open = TrayEvent::Action(Action::Open);
         for (message, w, l, answer, event) in [
             (
@@ -908,6 +1107,7 @@ mod tests {
             (WM_POWERBROADCAST, SUSPEND, 0, Some(1), None),
             (CALLBACK, 0, select, Some(0), Some(open)),
             (CALLBACK, 0, key_select, Some(0), Some(open)),
+            (CALLBACK, 0, message_click, Some(0), Some(open)),
             (CALLBACK, 0, 0, Some(0), None),
             (
                 WM_CLOSE,
@@ -991,6 +1191,35 @@ mod tests {
         assert!(!shell.0.borrow().timer);
         assert_eq!(want(&context, active_view()), Delivery::Applied);
         assert_eq!(events.try_recv(), Ok(TrayEvent::Icon(true)));
+    }
+
+    #[test]
+    fn a_message_is_shown_once_whatever_is_repeated() {
+        let shell = FakeShell::default();
+        let context = with_shell(shell.clone(), |_| {});
+        send(&context, NOTIFY);
+        assert!(shell.0.borrow().messages.is_empty());
+
+        let message = Message {
+            title: "Never Sleep 9.9.9 is available".into(),
+            text: "Open Never Sleep to update.".into(),
+        };
+        lock(&context.shared).message = Some(message.clone());
+        // Failed and repeated changes, a new taskbar, and a second request.
+        for request in [UPDATE, WM_TIMER, NOTIFY, NOTIFY, 0xC000, UPDATE] {
+            want(&context, active_view());
+            send(&context, request);
+        }
+        assert_eq!(shell.0.borrow().messages, [message]);
+    }
+
+    #[test]
+    fn long_texts_are_cut_and_end_with_zero() {
+        let mut field = [0_u16; 4];
+        write_text(&mut field, "ab");
+        assert_eq!(field, [97, 98, 0, 0]);
+        write_text(&mut field, "abcdef");
+        assert_eq!(field, [97, 98, 99, 0]);
     }
 
     #[test]

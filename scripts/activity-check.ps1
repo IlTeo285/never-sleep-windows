@@ -1,6 +1,7 @@
 # Checks "Appear active" of the release build with the real Windows idle time:
-# first turned on, then turned off. Shows only a notification area icon.
-# Needs external power, and that nobody touches the PC until it ends.
+# first turned on, then turned off, without "Keep awake on power". Shows only a
+# notification area icon. Needs external power or a battery above 20%, and that
+# nobody touches the PC until it ends.
 # Runs a copy of the app under a unique name, and only ever stops that copy.
 # Exit code: 0 passed, 1 failed, 2 undecided because of other input.
 # Usage: pwsh scripts/activity-check.ps1
@@ -36,13 +37,13 @@ public static class Input {
     Point p; return GetCursorPos(out p) ? p.X + "," + p.Y : "unknown";
   }
   // The same rule as the app's: a PC without a battery is on external power.
-  public static bool ExternalPower() {
+  public static bool EnoughPower() {
     PowerStatus s; if (!GetSystemPowerStatus(out s)) return false;
-    return s.Line == 1 || (s.Line == 255 && s.Flag == 128);
+    return s.Line == 1 || (s.Line == 255 && s.Flag == 128) || (s.Line == 0 && s.Percent > 20 && s.Percent <= 100);
   }
 }
 '@
-if (-not [Input]::ExternalPower()) { throw 'This check needs external power: the app does nothing on battery.' }
+if (-not [Input]::EnoughPower()) { throw 'This check needs external power or a battery above 20%: below that, Appear active pauses.' }
 
 function Launch([string]$argument) { AssertAlone; Start-Process $exe $argument -PassThru }
 function StopAll { Get-Process $name -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1 }
@@ -54,7 +55,7 @@ $prefs = Join-Path $root 'never-sleep-windows\prefs.json'
 # else is input of the user, after which the wait starts over.
 function Watch([bool]$on) {
     $label = if ($on) { 'option on' } else { 'option off' }
-    @{ enabled = $true; appear_active = $on } | ConvertTo-Json -Compress | Set-Content $prefs -Encoding utf8NoBOM
+    @{ enabled = $false; appear_active = $on; check_updates = $false } | ConvertTo-Json -Compress | Set-Content $prefs -Encoding utf8NoBOM
     $process = Launch '--autostart'
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $idle = [Input]::Idle(); $pointer = [Input]::Pointer()
@@ -85,6 +86,9 @@ function Watch([bool]$on) {
 Write-Host 'Do not touch the mouse or the keyboard until this ends, in up to six minutes.'
 New-Item -ItemType Directory (Split-Path $prefs) | Out-Null
 $env:RUNE_PREFS_DIR = $root
+# Where downloaded updates would go.
+$localAppData = $env:LOCALAPPDATA
+$env:LOCALAPPDATA = $root
 $codes = @()
 try {
     Copy-Item $built $exe
@@ -95,6 +99,7 @@ try {
 }
 finally {
     Remove-Item Env:RUNE_PREFS_DIR
+    $env:LOCALAPPDATA = $localAppData
     StopAll
     Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue
 }

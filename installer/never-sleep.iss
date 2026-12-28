@@ -51,6 +51,11 @@ Name: "{autodesktop}\{#Name}"; Filename: "{app}\{#Exe}"; IconFilename: "{app}\ap
 [Run]
 Filename: "{app}\{#Exe}"; Description: "{cm:LaunchProgram,{#Name}}"; Flags: nowait postinstall skipifsilent
 
+; Downloaded updates. The settings are elsewhere, and have a question of their own.
+[UninstallDelete]
+Type: filesandordirs; Name: "{localappdata}\never-sleep-windows\updates"
+Type: dirifempty; Name: "{localappdata}\never-sleep-windows"
+
 [Code]
 const
   WM_CLOSE = $0010;

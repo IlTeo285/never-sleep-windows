@@ -2,34 +2,38 @@
 
 mod activity;
 mod controller;
+mod fetch;
 mod instance;
 mod power;
 mod settings;
+mod setup;
 mod startup;
 mod taskbar;
 mod text;
 mod tray;
 mod ui;
+mod update;
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use rune::{App, AppHandle, AppSpec, Key, KeyEvent, Tx, WindowHandle};
 
-use activity::Activity;
-use controller::{Controller, NativePower};
+use activity::{Activity, Session};
+use controller::{Controller, NativePower, Status};
 use instance::{Instance, Signals};
 use power::PowerSource;
 use settings::Settings;
 use startup::Startup;
 use taskbar::TaskbarList;
 use text::{Language, Texts, fill};
-use tray::{Action, Delivery, Tray, TrayEvent, TrayView};
+use tray::{Action, Delivery, Mark, Options, Tray, TrayEvent, TrayView};
+use update::{Phase, Updater, Version};
 
 const APP_ICON: &[u8] = include_bytes!("../assets/app-icon.png");
 
-/// Window sizes, in points.
-const SIZE: (f32, f32) = (460.0, 720.0);
+/// Window sizes, in points. The height just fits a 1080p display at 125%.
+const SIZE: (f32, f32) = (460.0, 792.0);
 const MIN_SIZE: (f32, f32) = (420.0, 420.0);
 pub(crate) const TITLEBAR_HEIGHT: f32 = 44.0;
 /// Room left on the display for the taskbar and the window's own edges.
@@ -43,6 +47,7 @@ pub(crate) struct State {
     activity: Activity,
     settings: Settings,
     startup: Startup,
+    updater: Updater,
     /// Why the last choice could not be saved. It still applies to this run.
     save_error: Option<String>,
     /// Whether `start_native` ran. Previews and tests never poll.
@@ -66,14 +71,15 @@ pub(crate) struct State {
 }
 
 impl State {
-    /// Simulated power, input, settings, and startup entry: nothing here has
-    /// effects outside this process.
+    /// Simulated power, input, settings, startup entry, and updates: nothing here
+    /// has effects outside this process.
     fn new() -> Self {
         Self {
             controller: Controller::preview(PowerSource::Ac, false, false),
             activity: Activity::preview(),
             settings: Settings::memory(),
             startup: Startup::preview(),
+            updater: Updater::preview(),
             save_error: None,
             native: false,
             renew: false,
@@ -104,7 +110,12 @@ impl State {
             Box::new(NativePower { reason }),
         );
         self.activity = Activity::native();
+        self.read_session();
+        self.controller
+            .set_appear_active(self.settings.appear_active);
         self.startup = Startup::native();
+        let updated = handle.clone();
+        self.updater = Updater::native(move || updated.update_if(|s, _| s.tick()));
         self.handle = Some(handle.clone());
         self.tray = Tray::new(self.tray_view(), move |event| {
             on_tray_event(&handle, event);
@@ -138,6 +149,8 @@ impl State {
         if !value {
             self.activity.reset();
         }
+        self.read_session();
+        self.controller.set_appear_active(value);
         self.sync_tray();
     }
 
@@ -169,21 +182,104 @@ impl State {
         self.sync_taskbar();
     }
 
-    /// The option is on, and protection is really active, not only wanted.
-    fn appears_active(&self) -> bool {
-        self.settings.appear_active && self.controller.active()
+    /// Turning this off also ends whatever the network does at that moment.
+    fn toggle_check_updates(&mut self) {
+        let value = !self.settings.check_updates;
+        self.save_error = self.settings.set_check_updates(value).err();
+        self.poll_updates();
+        self.sync_tray();
+    }
+
+    /// The first button of the update box. The download needs two presses: this
+    /// one asks, and the next one confirms.
+    fn press_update(&mut self, tx: &mut Tx) {
+        // Holding the key down must not confirm what it just asked.
+        if tx.key_repeat() {
+            return;
+        }
+        let Some(version) = self.updater.offer(&self.settings) else {
+            return;
+        };
+        match self.updater.phase() {
+            Phase::Idle if self.updater.installed => self.updater.confirm(),
+            Phase::Idle | Phase::Failed | Phase::Rejected => {
+                // The address is fixed, so it can't be refused.
+                tx.open_url(update::PAGE).ok();
+            }
+            Phase::Confirming => self.updater.install(version),
+            Phase::Downloading | Phase::Starting => {}
+        }
+    }
+
+    /// The second one: Cancel, or Try again.
+    fn press_update_second(&mut self, tx: &mut Tx) {
+        if tx.key_repeat() {
+            return;
+        }
+        match self.updater.phase() {
+            Phase::Confirming | Phase::Downloading => self.updater.cancel(),
+            Phase::Failed | Phase::Rejected => self.updater.confirm(),
+            Phase::Idle | Phase::Starting => {}
+        }
+    }
+
+    /// Returns whether anything visible changed.
+    fn poll_updates(&mut self) -> bool {
+        let changes = self.updater.poll(&mut self.settings);
+        if let (Some(version), Some(tray)) = (changes.notify, &self.tray) {
+            let texts = self.texts();
+            tray.notify(fill(texts.update_title, version), texts.notify_text.into());
+        }
+        changes.visible
+    }
+
+    /// Only Appear active cares about the session, so it isn't read without it.
+    fn read_session(&mut self) {
+        self.controller.session = if self.settings.appear_active {
+            self.activity.session()
+        } else {
+            Session::Open
+        };
+    }
+
+    /// Appear active is allowed now, and Windows doesn't ignore it.
+    fn appearing(&self) -> bool {
+        self.controller.appears_active() && !self.activity.failing()
+    }
+
+    fn mark(&self) -> Mark {
+        if self.appearing() {
+            Mark::Check
+        } else if self.controller.active() {
+            Mark::Sun
+        } else {
+            Mark::Ring
+        }
+    }
+
+    fn status_text(&self) -> &'static str {
+        let texts = self.texts();
+        match self.controller.status() {
+            Status::Active if self.appearing() => texts.status_appearing,
+            status => ui::status_text(texts, status),
+        }
     }
 
     fn tray_view(&self) -> TrayView {
-        let texts = self.texts();
+        let options = Options {
+            enabled: self.controller.enabled,
+            display: self.controller.display,
+            appear_active: self.settings.appear_active,
+            startup: self.startup.on(),
+        };
+        let update = self.updater.offer(&self.settings);
+        let update = update.map(|version| version.to_string());
         tray::build_view(
-            texts,
-            ui::status_text(texts, self.controller.status()),
-            self.controller.active(),
-            self.controller.enabled,
-            self.controller.display,
-            self.settings.appear_active,
-            self.startup.on(),
+            self.texts(),
+            self.status_text(),
+            self.mark(),
+            &options,
+            update.as_deref(),
         )
     }
 
@@ -241,6 +337,9 @@ impl State {
         self.save_error = saved.err();
         self.controller.set_display(self.settings.display);
         self.controller.set_enabled(self.settings.enabled);
+        self.read_session();
+        self.controller
+            .set_appear_active(self.settings.appear_active);
         self.sync_taskbar();
         true
     }
@@ -252,7 +351,7 @@ impl State {
         let save = self.save_error.as_ref();
         let settings = self.settings.notice();
         let startup = self.startup.notice();
-        let activity_failing = self.appears_active() && self.activity.failing();
+        let activity_failing = self.controller.appears_active() && self.activity.failing();
         [
             power.map(|problem| ui::problem_text(texts, problem)),
             save.map(|error| fill(texts.error_save, error)),
@@ -269,6 +368,8 @@ impl State {
     /// Returns whether anything visible changed.
     fn tick(&mut self) -> bool {
         let tray_failed = self.tray_failed;
+        let before = (self.status_text(), self.mark());
+        self.read_session();
         let power_changed = if self.renew {
             self.controller.resume()
         } else {
@@ -277,17 +378,27 @@ impl State {
         // Not `||`: everything must run.
         let changed = self.retry_settings() | power_changed | self.startup.refresh();
         // Only now, since it depends on the settings and power read above.
-        let activity_changed = self.activity.update(self.appears_active());
+        let activity_changed = self.activity.update(self.controller.appears_active());
+        let update_changed = self.poll_updates();
+        // A lock can change these with the same source and request.
+        let status_changed = before != (self.status_text(), self.mark());
         self.sync_tray();
         if taskbar::needs_refresh(self.button_visible(), self.button_failed) {
             self.sync_taskbar();
         }
-        changed || activity_changed || tray_failed != self.tray_failed
+        changed
+            || activity_changed
+            || update_changed
+            || status_changed
+            || tray_failed != self.tray_failed
     }
 
     /// Like `tick`, after the system resumed from sleep.
     fn resume(&mut self) -> bool {
-        self.controller.resume() | self.tick()
+        let before = (self.status_text(), self.mark());
+        self.read_session();
+        let changed = self.controller.resume() | self.tick();
+        changed || before != (self.status_text(), self.mark())
     }
 }
 
@@ -493,6 +604,22 @@ fn main() {
             ("unknown", |s| {
                 s.controller = Controller::preview(PowerSource::Unknown, true, false)
             }),
+            ("appearing", |s| {
+                s.controller = Controller::preview(PowerSource::Ac, true, false);
+                s.set_appear_active(true);
+            }),
+            ("appearing-battery", |s| {
+                s.controller = Controller::preview(PowerSource::Battery, false, false);
+                s.set_appear_active(true);
+            }),
+            ("low", |s| {
+                s.controller = Controller::preview(PowerSource::LowBattery, false, false);
+                s.set_appear_active(true);
+            }),
+            ("update", |s| {
+                s.controller = Controller::preview(PowerSource::Ac, true, false);
+                s.settings.set_update(0, Version::parse("9.9.9"));
+            }),
         ],
         ..AppSpec::new(title, SIZE, State::new, ui::view)
     })
@@ -516,15 +643,19 @@ mod tests {
 
     use super::*;
     use activity::fake::Desk;
-    use controller::{Assertion, PowerBackend, Problem, Status};
+    use controller::{Assertion, PowerBackend, Problem};
+    use setup::{Error, Launch};
     use startup::{Notice, RunKey};
+    use update::fake::Server;
+    use update::{Job, Outcome};
 
-    const SWITCHES: [&str; 5] = [
+    const SWITCHES: [&str; 6] = [
         "enable-switch",
         "display-switch",
         "active-switch",
         "startup-switch",
         "taskbar-switch",
+        "updates-switch",
     ];
 
     fn preview(source: PowerSource, enabled: bool, display: bool) -> State {
@@ -572,13 +703,14 @@ mod tests {
     }
 
     /// Whether each switch is on, in window order.
-    fn switches(state: &State) -> [bool; 5] {
+    fn switches(state: &State) -> [bool; 6] {
         [
             state.controller.enabled,
             state.controller.display,
             state.settings.appear_active,
             state.startup.on(),
             state.settings.show_in_taskbar,
+            state.settings.check_updates,
         ]
     }
 
@@ -596,7 +728,7 @@ mod tests {
     #[test]
     fn state_starts_without_native_effects() {
         let mut state = State::new();
-        assert_eq!(switches(&state), [false, false, false, false, true]);
+        assert_eq!(switches(&state), [false, false, false, false, true, true]);
         assert!(!state.controller.active());
         assert!(state.notices().is_empty());
 
@@ -605,9 +737,10 @@ mod tests {
         state.toggle_appear_active();
         state.toggle_startup();
         state.toggle_show_in_taskbar();
-        assert_eq!(switches(&state), [true, true, true, true, false]);
+        state.toggle_check_updates();
+        assert_eq!(switches(&state), [true, true, true, true, false, false]);
         assert!(state.controller.active(), "simulated AC");
-        assert!(state.appears_active(), "simulated input");
+        assert!(state.appearing(), "simulated input");
         assert!(state.settings.enabled && state.settings.display);
         assert!(state.notices().is_empty(), "saved in memory only");
 
@@ -707,7 +840,7 @@ mod tests {
         let active = state.controller.active();
         let notices = state.notices();
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(on, [true, true, true, false, false]);
+        assert_eq!(on, [true, true, true, false, false, true]);
         assert!(active);
         assert_eq!(desk.sends.get(), 1, "in the same refresh");
         assert!(notices.is_empty());
@@ -743,8 +876,10 @@ mod tests {
 
         /// The switches, and how often the window opened and the app quit.
         fn seen(&self) -> ([bool; 5], u32, u32) {
-            let switches = switches(&self.state.borrow());
-            (switches, self.opened.get(), self.quits.get())
+            // The menu doesn't have the last one.
+            let [menu @ .., updates] = switches(&self.state.borrow());
+            assert!(updates);
+            (menu, self.opened.get(), self.quits.get())
         }
     }
 
@@ -964,24 +1099,140 @@ mod tests {
     }
 
     #[test]
-    fn sends_only_while_protection_is_active() {
-        for bits in 0..8 {
+    fn every_combination_sends_and_tells_the_truth() {
+        use PowerSource::{Ac, Battery, LowBattery, UncertainBattery, Unknown};
+        let texts = Language::English.texts();
+        for bits in 0..16 {
             let (appear_active, enabled) = (bits & 1 != 0, bits & 2 != 0);
-            let fails = bits & 4 != 0;
-            for source in [PowerSource::Ac, PowerSource::Battery, PowerSource::Unknown] {
+            let (fails, locked) = (bits & 4 != 0, bits & 8 != 0);
+            for source in [Ac, Battery, LowBattery, UncertainBattery, Unknown] {
                 let (mut state, supply, desk) = supplied();
                 supply.source.set(source);
                 supply.fails.set(fails);
+                desk.locked.set(locked);
                 state.set_appear_active(appear_active);
                 state.set_enabled(enabled);
                 tick_at(&mut state, &desk, 50_000);
-                let label = format!("{appear_active}, {enabled}, {source:?}, fails: {fails}");
-                let active = enabled && source == PowerSource::Ac && !fails;
+                let label = format!(
+                    "appear active: {appear_active}, enabled: {enabled}, {source:?}, \
+                     fails: {fails}, locked: {locked}"
+                );
+                let appearing =
+                    appear_active && matches!(source, Ac | Battery) && !locked && !fails;
+                let active = appearing || (enabled && source == Ac && !fails);
                 assert_eq!(state.controller.active(), active, "{label}");
                 assert_eq!(state.controller.enabled, enabled, "{label}");
-                let expected = u32::from(appear_active && active);
-                assert_eq!(desk.sends.get(), expected, "{label}");
+                assert_eq!(state.settings.appear_active, appear_active, "{label}");
+                assert_eq!(desk.sends.get(), u32::from(appearing), "{label}");
+                let mark = match (appearing, active) {
+                    (true, _) => Mark::Check,
+                    (false, true) => Mark::Sun,
+                    (false, false) => Mark::Ring,
+                };
+                assert_eq!(state.mark(), mark, "{label}");
+                let status = state.status_text();
+                assert_eq!(status == texts.status_appearing, appearing, "{label}");
+                let awake = active && !appearing;
+                assert_eq!(status == texts.status_active, awake, "{label}");
             }
+        }
+    }
+
+    #[test]
+    fn icon_text_and_request_agree_at_every_step() {
+        let texts = Language::English.texts();
+        let (mut state, supply, desk) = supplied();
+        let step = |state: &State, mark: Mark, status: &'static str, events: &[&str]| {
+            assert_eq!((state.mark(), state.status_text()), (mark, status));
+            let view = state.tray_view();
+            assert_eq!(view.mark, mark);
+            assert_eq!(view.tooltip, fill(texts.tooltip, status));
+            assert_eq!(supply.events.take(), events, "{status}");
+        };
+        step(&state, Mark::Ring, texts.status_off, &[]);
+        state.set_appear_active(true);
+        step(
+            &state,
+            Mark::Check,
+            texts.status_appearing,
+            &["acquire:false"],
+        );
+
+        desk.locked.set(true);
+        assert!(state.tick(), "the window must redraw");
+        step(&state, Mark::Ring, texts.status_locked, &["release:false"]);
+        // The other option doesn't care about the lock.
+        state.set_enabled(true);
+        step(&state, Mark::Sun, texts.status_active, &["acquire:false"]);
+        desk.locked.set(false);
+        assert!(state.tick(), "only the text and the icon change");
+        step(&state, Mark::Check, texts.status_appearing, &[]);
+        state.set_enabled(false);
+
+        supply.source.set(PowerSource::Battery);
+        assert!(state.tick());
+        step(
+            &state,
+            Mark::Check,
+            texts.status_appearing,
+            &["acquire:true", "release:false"],
+        );
+        supply.source.set(PowerSource::LowBattery);
+        assert!(state.tick());
+        step(
+            &state,
+            Mark::Ring,
+            texts.status_needs_power,
+            &["release:true"],
+        );
+        supply.source.set(PowerSource::Battery);
+        assert!(!state.tick(), "still paused");
+        step(&state, Mark::Ring, texts.status_needs_power, &[]);
+        supply.source.set(PowerSource::Ac);
+        assert!(state.tick());
+        step(
+            &state,
+            Mark::Check,
+            texts.status_appearing,
+            &["acquire:false"],
+        );
+        state.set_appear_active(false);
+        step(&state, Mark::Ring, texts.status_off, &["release:false"]);
+    }
+
+    #[test]
+    fn untold_lock_state_pauses_appear_active_until_it_is_known() {
+        let texts = Language::English.texts();
+        for source in [PowerSource::Ac, PowerSource::Battery] {
+            let (mut state, supply, desk) = supplied();
+            supply.source.set(source);
+            state.set_appear_active(true);
+            let display = source == PowerSource::Battery;
+            let acquired = format!("acquire:{display}");
+            assert_eq!(supply.events.take(), [acquired.as_str()]);
+
+            // The query fails, and then the user locks the PC.
+            desk.untold.set(true);
+            for locked in [false, true] {
+                desk.locked.set(locked);
+                tick_at(&mut state, &desk, 100_000);
+                assert!(!state.controller.active());
+                let seen = (state.mark(), state.status_text());
+                assert_eq!(seen, (Mark::Ring, texts.status_lock_unknown));
+            }
+            assert_eq!(supply.events.take(), [format!("release:{display}")]);
+            assert_eq!(desk.sends.get(), 0);
+            // The other option doesn't care.
+            state.set_enabled(true);
+            assert_eq!(state.controller.active(), source == PowerSource::Ac);
+            state.set_enabled(false);
+            supply.events.take();
+
+            desk.untold.set(false);
+            desk.locked.set(false);
+            assert!(state.tick(), "goes on by itself");
+            assert_eq!(state.mark(), Mark::Check);
+            assert_eq!(supply.events.take(), [acquired]);
         }
     }
 
@@ -997,48 +1248,50 @@ mod tests {
     }
 
     #[test]
-    fn battery_pauses_sending_and_keeps_the_choice() {
+    fn battery_keeps_sending_until_it_is_low_and_keeps_the_choice() {
         let (mut state, supply, desk) = supplied();
-        state.set_enabled(true);
         state.set_appear_active(true);
         tick_at(&mut state, &desk, 50_000);
         assert_eq!(desk.sends.get(), 1);
 
         supply.source.set(PowerSource::Battery);
-        for now in (52_000..300_000).step_by(2_000) {
+        for now in (52_000..=300_000).step_by(2_000) {
             tick_at(&mut state, &desk, now);
         }
-        assert_eq!(desk.sends.get(), 1);
+        assert_eq!(desk.sends.get(), 6, "every 50 seconds");
+
+        supply.source.set(PowerSource::LowBattery);
+        for now in (302_000..600_000).step_by(2_000) {
+            tick_at(&mut state, &desk, now);
+        }
+        assert_eq!(desk.sends.get(), 6);
         assert!(state.settings.appear_active);
 
         supply.source.set(PowerSource::Ac);
-        tick_at(&mut state, &desk, 300_000);
-        assert_eq!(desk.sends.get(), 2);
+        tick_at(&mut state, &desk, 600_000);
+        assert_eq!(desk.sends.get(), 7);
     }
 
     #[test]
-    fn appear_active_adds_no_power_requests() {
+    fn appear_active_shares_the_request_on_external_power() {
         let events = |appear_active| {
             let (mut state, supply, desk) = supplied();
-            state.set_appear_active(appear_active);
             state.set_enabled(true);
+            state.set_appear_active(appear_active);
             tick_at(&mut state, &desk, 50_000);
             state.set_display(true);
             tick_at(&mut state, &desk, 100_000);
-            supply.source.set(PowerSource::Battery);
-            tick_at(&mut state, &desk, 150_000);
-            supply.source.set(PowerSource::Ac);
-            tick_at(&mut state, &desk, 200_000);
             state.toggle_appear_active();
             state.toggle_appear_active();
             state.resume();
             state.set_display(false);
+            state.set_appear_active(false);
             state.set_enabled(false);
             assert_eq!(desk.sends.get() > 0, appear_active);
             supply.events.take()
         };
         let without = events(false);
-        assert!(without.len() >= 8, "{without:?}");
+        assert_eq!(without.len(), 8, "{without:?}");
         assert_eq!(events(true), without);
     }
 
@@ -1071,14 +1324,21 @@ mod tests {
         );
         assert_eq!(state.notices(), [texts.error_active]);
         assert_eq!(state.controller.status(), Status::Active);
+        assert_eq!(state.mark(), Mark::Sun, "awake, but not appearing active");
+        assert_eq!(state.status_text(), texts.status_active);
 
         // Hidden while there is nothing to send, but not forgotten.
-        supply.source.set(PowerSource::Battery);
+        supply.source.set(PowerSource::LowBattery);
         state.tick();
         assert!(state.notices().is_empty());
         supply.source.set(PowerSource::Ac);
         state.tick();
         assert_eq!(state.notices(), [texts.error_active]);
+
+        // Just as useful to those who only use this option.
+        state.set_enabled(false);
+        assert_eq!(state.notices(), [texts.error_active]);
+        state.set_enabled(true);
 
         state.set_appear_active(false);
         assert!(state.notices().is_empty());
@@ -1091,37 +1351,211 @@ mod tests {
     fn tray_view_follows_state() {
         let texts = Language::English.texts();
         let mut state = State::new();
-        let expected = |status, active, enabled, display, appear_active, startup| {
-            tray::build_view(
-                texts,
-                status,
-                active,
-                enabled,
-                display,
-                appear_active,
-                startup,
-            )
-        };
+        let mut options = Options::default();
         assert_eq!(
             state.tray_view(),
-            expected(texts.status_off, false, false, false, false, false)
+            tray::build_view(texts, texts.status_off, Mark::Ring, &options, None)
         );
         state.toggle_enabled();
         state.toggle_startup();
+        (options.enabled, options.startup) = (true, true);
         assert_eq!(
             state.tray_view(),
-            expected(texts.status_active, true, true, false, false, true)
+            tray::build_view(texts, texts.status_active, Mark::Sun, &options, None)
         );
         state.toggle_appear_active();
+        options.appear_active = true;
         assert_eq!(
             state.tray_view(),
-            expected(texts.status_active, true, true, false, true, true)
+            tray::build_view(texts, texts.status_appearing, Mark::Check, &options, None)
+        );
+        state.settings.set_update(0, Version::parse("9.9.9"));
+        let update = Some("9.9.9");
+        assert_eq!(
+            state.tray_view(),
+            tray::build_view(texts, texts.status_appearing, Mark::Check, &options, update)
         );
         let state = preview(PowerSource::Battery, true, true);
+        let options = Options {
+            enabled: true,
+            display: true,
+            ..Options::default()
+        };
         assert_eq!(
             state.tray_view(),
-            expected(texts.status_battery, false, true, true, false, false)
+            tray::build_view(texts, texts.status_battery, Mark::Ring, &options, None)
         );
+    }
+
+    /// A copy that found version 9.9.9.
+    fn with_update() -> (State, Rc<Server>) {
+        let server = Rc::new(Server::default());
+        server.uptime.set(60);
+        let mut state = State {
+            updater: Updater::new(Box::new(server.clone()), true),
+            ..State::new()
+        };
+        assert!(!state.tick());
+        server.answer(Outcome::Checked(Ok(Version::parse("9.9.9"))));
+        assert!(state.tick(), "the window must redraw");
+        assert!(!state.tick());
+        (state, server)
+    }
+
+    /// What the update box says, and its buttons.
+    fn update_box(rt: &Runtime<State>) -> [Option<String>; 3] {
+        let name = |key: &str| {
+            let mut nodes = vec![rt.accessibility_json()];
+            while let Some(node) = nodes.pop() {
+                if node["key"] == key {
+                    assert_eq!(node["role"], "button");
+                    return node["name"].as_str().map(str::to_owned);
+                }
+                if let Some(children) = node["children"].as_array() {
+                    nodes.extend(children.iter().cloned());
+                }
+            }
+            None
+        };
+        [
+            text_of(rt, "update-info"),
+            name("update-primary"),
+            name("update-secondary"),
+        ]
+    }
+
+    fn some(texts: [&str; 3]) -> [Option<String>; 3] {
+        texts.map(|text| (!text.is_empty()).then(|| text.to_owned()))
+    }
+
+    #[test]
+    fn update_is_downloaded_only_after_a_confirmation() {
+        let texts = Language::English.texts();
+        let (state, server) = with_update();
+        let mut rt = runtime(state);
+        assert_eq!(
+            text_of(&rt, "update-title").as_deref(),
+            Some("Never Sleep 9.9.9 is available")
+        );
+        let current = format!("You have version {}.", env!("CARGO_PKG_VERSION"));
+        assert_eq!(update_box(&rt), some([&current, texts.update_button, ""]));
+        assert!(rt.state.notices().is_empty(), "not a problem");
+
+        click(&mut rt, "update-primary");
+        let question = some([texts.update_confirm, texts.update_start, texts.cancel]);
+        assert_eq!(update_box(&rt), question);
+        click(&mut rt, "update-secondary");
+        assert_eq!(update_box(&rt), some([&current, texts.update_button, ""]));
+        assert_eq!(server.started.get(), 1, "only the check");
+
+        click(&mut rt, "update-primary");
+        click(&mut rt, "update-primary");
+        let version = Version::parse("9.9.9").unwrap();
+        assert_eq!(server.jobs.borrow()[1].job, Job::Install(version));
+        assert_eq!(
+            update_box(&rt),
+            some([texts.update_downloading, "", texts.cancel])
+        );
+        server.answer(Outcome::Starting);
+        rt.update(|s, _| assert!(s.tick()));
+        rt.frame(0.3);
+        assert_eq!(update_box(&rt), some([texts.update_starting, "", ""]));
+        server.answer(Outcome::Installed(Launch::Declined));
+        rt.update(|s, _| assert!(s.tick()));
+        rt.frame(0.3);
+        assert_eq!(update_box(&rt), some([&current, texts.update_button, ""]));
+        assert!(rt.take_url_requests().is_empty());
+    }
+
+    #[test]
+    fn failed_update_offers_the_page_and_another_try() {
+        let texts = Language::English.texts();
+        for (error, info) in [
+            (Error::Failed, texts.update_failed),
+            (Error::Rejected, texts.update_rejected),
+        ] {
+            let (state, server) = with_update();
+            let mut rt = runtime(state);
+            click(&mut rt, "update-primary");
+            click(&mut rt, "update-primary");
+            server.answer(Outcome::Failed(error));
+            rt.update(|s, _| assert!(s.tick()));
+            rt.frame(0.3);
+            let failed = some([info, texts.update_page, texts.update_retry]);
+            assert_eq!(update_box(&rt), failed);
+            click(&mut rt, "update-primary");
+            assert_eq!(rt.take_url_requests(), [update::PAGE]);
+            click(&mut rt, "update-secondary");
+            assert_eq!(rt.state.updater.phase(), Phase::Confirming);
+            assert_eq!(server.started.get(), 2, "not without another confirmation");
+        }
+    }
+
+    #[test]
+    fn copy_without_the_installer_only_opens_the_page() {
+        let texts = Language::English.texts();
+        let (mut state, server) = with_update();
+        state.updater.installed = false;
+        let mut rt = runtime(state);
+        let [info, first, second] = update_box(&rt);
+        assert!(info.unwrap().contains(texts.update_portable));
+        assert_eq!((first.as_deref(), second), (Some(texts.update_page), None));
+        click(&mut rt, "update-primary");
+        assert_eq!(rt.take_url_requests(), [update::PAGE]);
+        assert_eq!(rt.state.updater.phase(), Phase::Idle);
+        assert_eq!(server.started.get(), 1, "only the check");
+    }
+
+    #[test]
+    fn turning_checks_off_ends_the_update_at_once() {
+        let (state, server) = with_update();
+        let mut rt = runtime(state);
+        click(&mut rt, "update-primary");
+        click(&mut rt, "update-primary");
+        rt.update(|s, _| s.toggle_check_updates());
+        rt.frame(0.3);
+        assert_eq!(update_box(&rt), [None, None, None]);
+        assert!(
+            server.jobs.borrow()[1]
+                .stop
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        assert_eq!(text_of(&rt, "update-title"), None);
+        rt.state.tick();
+        assert_eq!(server.started.get(), 2);
+        assert!(rt.state.settings.show_in_taskbar);
+    }
+
+    #[test]
+    fn keyboard_reaches_the_update_buttons() {
+        let (state, server) = with_update();
+        let mut rt = runtime(state);
+        press(&mut rt, Key::Tab);
+        press(&mut rt, Key::Text(" ".into()));
+        assert_eq!(rt.state.updater.phase(), Phase::Confirming);
+        for expected in ["update-secondary", "enable-switch"] {
+            press(&mut rt, Key::Tab);
+            let focused = rt.elements().into_iter().find(|element| element.focused);
+            assert_eq!(focused.and_then(|e| e.key).as_deref(), Some(expected));
+        }
+        assert_eq!(server.started.get(), 1);
+    }
+
+    #[test]
+    fn hanging_network_holds_nothing_up() {
+        let (mut state, supply, desk) = supplied();
+        let server = Rc::new(Server::default());
+        server.uptime.set(60);
+        state.updater = Updater::new(Box::new(server.clone()), true);
+        state.set_appear_active(true);
+        // Never answered.
+        for now in (0..=100_000).step_by(2_000) {
+            tick_at(&mut state, &desk, now);
+        }
+        assert_eq!((server.started.get(), desk.sends.get()), (1, 2));
+        supply.source.set(PowerSource::LowBattery);
+        assert!(state.tick());
+        assert!(!state.controller.active());
     }
 
     #[test]
@@ -1129,6 +1563,17 @@ mod tests {
         let texts = Language::English.texts();
         let mut failed = preview(PowerSource::Unknown, true, false);
         failed.controller.problem = Some(Problem::Source(31));
+        let appear_active = |source| {
+            let mut state = preview(source, false, false);
+            state.set_appear_active(true);
+            state
+        };
+        let mut locked = appear_active(PowerSource::Battery);
+        locked.controller.session = Session::Closed;
+        locked.controller.refresh();
+        let mut untold = appear_active(PowerSource::Battery);
+        untold.controller.session = Session::Unknown;
+        untold.controller.refresh();
         for (state, status, status_text, source_text) in [
             (
                 preview(PowerSource::Ac, false, false),
@@ -1160,9 +1605,52 @@ mod tests {
                 texts.status_unknown,
                 texts.source_unknown,
             ),
+            (
+                appear_active(PowerSource::Ac),
+                Status::Active,
+                texts.status_appearing,
+                texts.source_ac,
+            ),
+            (
+                appear_active(PowerSource::Battery),
+                Status::Active,
+                texts.status_appearing,
+                texts.source_battery,
+            ),
+            (
+                locked,
+                Status::Locked,
+                texts.status_locked,
+                texts.source_battery,
+            ),
+            (
+                untold,
+                Status::LockUnknown,
+                texts.status_lock_unknown,
+                texts.source_battery,
+            ),
+            (
+                appear_active(PowerSource::LowBattery),
+                Status::NeedsPower,
+                texts.status_needs_power,
+                texts.source_low,
+            ),
+            (
+                appear_active(PowerSource::UncertainBattery),
+                Status::NeedsPower,
+                texts.status_needs_power,
+                texts.source_uncertain,
+            ),
+            // Without the option the charge doesn't matter.
+            (
+                preview(PowerSource::LowBattery, true, false),
+                Status::Battery,
+                texts.status_battery,
+                texts.source_battery,
+            ),
         ] {
             assert_eq!(state.controller.status(), status);
-            assert_eq!(ui::status_text(texts, status), status_text);
+            assert_eq!(state.status_text(), status_text);
             let rt = runtime(state);
             assert_eq!(text_of(&rt, "status-label").as_deref(), Some(status_text));
             assert!(shown_texts(&rt).iter().any(|text| text == source_text));
@@ -1175,14 +1663,17 @@ mod tests {
         for key in SWITCHES {
             click(&mut rt, key);
         }
-        assert_eq!(switches(&rt.state), [true, true, true, true, false]);
+        assert_eq!(switches(&rt.state), [true, true, true, true, false, false]);
         assert!(rt.state.controller.active());
         click(&mut rt, "enable-switch");
-        assert_eq!(switches(&rt.state), [false, true, true, true, false]);
-        assert!(!rt.state.controller.active());
-        // Usable without protection too, and changes nothing else.
+        assert_eq!(switches(&rt.state), [false, true, true, true, false, false]);
+        assert!(rt.state.appearing(), "works on its own");
         click(&mut rt, "active-switch");
-        assert_eq!(switches(&rt.state), [false, true, false, true, false]);
+        assert_eq!(
+            switches(&rt.state),
+            [false, true, false, true, false, false]
+        );
+        assert!(!rt.state.controller.active());
         click(&mut rt, "hide-window");
         assert_eq!(rt.shell_request.take(), Some(Shell::Close));
 
@@ -1244,6 +1735,7 @@ mod tests {
             (texts.active_title, texts.active_info),
             (texts.startup_title, texts.startup_info),
             (texts.taskbar_title, texts.taskbar_info),
+            (texts.updates_title, texts.updates_info),
         ];
         let mut rt = runtime(State::new());
         for _ in 0..2 {
@@ -1294,6 +1786,8 @@ mod tests {
             texts.startup_info,
             texts.taskbar_title,
             texts.taskbar_info,
+            texts.updates_title,
+            texts.updates_info,
             texts.note_title,
             texts.note_info,
             texts.footer,
@@ -1301,6 +1795,13 @@ mod tests {
         ] {
             assert!(shown.iter().any(|text| text == expected), "{expected}");
         }
+        let mut state = State::new();
+        state.set_appear_active(true);
+        let shown = shown_texts(&runtime(state));
+        for expected in [texts.note_active_title, texts.note_active_info] {
+            assert!(shown.iter().any(|text| text == expected), "{expected}");
+        }
+        assert!(!shown.iter().any(|text| text == texts.note_title));
     }
 
     /// A startup entry that cannot be read.
@@ -1427,13 +1928,18 @@ mod tests {
                 (PowerSource::Battery, true, false),
                 (PowerSource::Ac, false, false),
                 (PowerSource::Unknown, true, false),
+                (PowerSource::LowBattery, false, false),
             ] {
-                let rt = runtime_sized(preview(source, enabled, display), SIZE, scale);
-                let (content, viewport) = content_and_viewport(&rt);
-                assert!(
-                    content <= viewport + 0.5,
-                    "content ends at {content}, viewport at {viewport}, scale {scale}"
-                );
+                for appear_active in [false, true] {
+                    let mut state = preview(source, enabled, display);
+                    state.set_appear_active(appear_active);
+                    let rt = runtime_sized(state, SIZE, scale);
+                    let (content, viewport) = content_and_viewport(&rt);
+                    assert!(
+                        content <= viewport + 0.5,
+                        "content ends at {content}, viewport at {viewport}, scale {scale}"
+                    );
+                }
             }
         }
         // The same measure does see an overflow in the smallest window.
@@ -1446,8 +1952,8 @@ mod tests {
         for (display_pixels, scale, expected) in [
             (1080, 1.0, None),
             (1080, 1.25, None),
-            (792, 1.0, None),
-            (791, 1.0, Some(719.0)),
+            (864, 1.0, None),
+            (863, 1.0, Some(791.0)),
             (1080, 1.5, Some(648.0)),
             (1440, 2.0, Some(648.0)),
             (768, 2.0, Some(MIN_SIZE.1)),

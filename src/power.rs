@@ -3,7 +3,7 @@
 //! Power requests prevent automatic idle sleep and belong to this process, so
 //! Windows drops them when it exits, even after a crash. They don't block an
 //! explicit Sleep command, shutdown, or closing the lid. The app must keep
-//! checking the power source and drop its guard on battery.
+//! checking the power source and drop its guard when the policy below ends.
 
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -29,24 +29,48 @@ const CONTEXT_VERSION: u32 = 0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerSource {
     Ac,
-    /// Includes a UPS that Windows reports as a battery.
+    /// Above the limit. Includes a UPS that Windows reports as a battery.
     Battery,
+    /// At or below `BATTERY_LIMIT`.
+    LowBattery,
+    /// On battery, but Windows doesn't tell a charge that makes sense.
+    UncertainBattery,
     /// Windows cannot tell. Fail closed.
     Unknown,
 }
 
-/// Never keep a machine awake on battery or on an unrecognized power source.
+impl PowerSource {
+    pub fn on_battery(self) -> bool {
+        matches!(
+            self,
+            Self::Battery | Self::LowBattery | Self::UncertainBattery
+        )
+    }
+}
+
+/// The charge, in percent, at which Appear active stops keeping the PC awake.
+pub const BATTERY_LIMIT: u8 = 20;
+
+/// "Keep awake on power" never works on battery or on an unrecognized source.
 pub fn should_inhibit(enabled: bool, source: PowerSource) -> bool {
     enabled && source == PowerSource::Ac
 }
 
-/// Interprets `ACLineStatus` and `BatteryFlag`. Charging state is deliberately
-/// irrelevant: a full battery on AC is still AC.
-pub fn map_source(ac_line: u8, battery_flag: u8) -> PowerSource {
+/// Appear active also works on battery, as long as the charge is known to be
+/// above the limit.
+pub fn may_appear_active(source: PowerSource) -> bool {
+    matches!(source, PowerSource::Ac | PowerSource::Battery)
+}
+
+/// Interprets `ACLineStatus`, `BatteryFlag` and `BatteryLifePercent`. Charging
+/// state is deliberately irrelevant: a full battery on AC is still AC.
+pub fn map_source(ac_line: u8, battery_flag: u8, percent: u8) -> PowerSource {
     const NO_BATTERY: u8 = 128;
     match (ac_line, battery_flag) {
         (1, _) => PowerSource::Ac,
-        (0, _) => PowerSource::Battery,
+        (0, _) if percent <= BATTERY_LIMIT => PowerSource::LowBattery,
+        (0, _) if percent <= 100 => PowerSource::Battery,
+        (0, _) => PowerSource::UncertainBattery,
         // A PC without a battery can only be running on external power.
         (255, NO_BATTERY) => PowerSource::Ac,
         _ => PowerSource::Unknown,
@@ -60,7 +84,11 @@ pub fn power_source() -> Result<PowerSource, u32> {
     if unsafe { GetSystemPowerStatus(&mut status) } == 0 {
         return Err(last_error());
     }
-    Ok(map_source(status.ACLineStatus, status.BatteryFlag))
+    Ok(map_source(
+        status.ACLineStatus,
+        status.BatteryFlag,
+        status.BatteryLifePercent,
+    ))
 }
 
 /// Call immediately after the failure: any other API may replace the code.
@@ -197,33 +225,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_enabled_ac_allows_protection() {
-        for source in [PowerSource::Ac, PowerSource::Battery, PowerSource::Unknown] {
-            assert!(!should_inhibit(false, source));
+    fn each_option_has_its_own_sources() {
+        // On battery, keep awake on power, and Appear active.
+        for (source, on_battery, on_power, appear_active) in [
+            (PowerSource::Ac, false, true, true),
+            (PowerSource::Battery, true, false, true),
+            (PowerSource::LowBattery, true, false, false),
+            (PowerSource::UncertainBattery, true, false, false),
+            (PowerSource::Unknown, false, false, false),
+        ] {
+            assert_eq!(source.on_battery(), on_battery, "{source:?}");
+            assert!(!should_inhibit(false, source), "{source:?}");
+            assert_eq!(should_inhibit(true, source), on_power, "{source:?}");
+            assert_eq!(may_appear_active(source), appear_active, "{source:?}");
         }
-        assert!(should_inhibit(true, PowerSource::Ac));
-        assert!(!should_inhibit(true, PowerSource::Battery));
-        assert!(!should_inhibit(true, PowerSource::Unknown));
     }
 
     #[test]
     fn maps_windows_power_status() {
-        for (ac_line, battery_flag, expected) in [
-            (1, 0, PowerSource::Ac),
-            (1, 8, PowerSource::Ac),
-            (1, 128, PowerSource::Ac),
-            (1, 255, PowerSource::Ac),
-            (0, 1, PowerSource::Battery),
-            (0, 128, PowerSource::Battery),
-            (255, 128, PowerSource::Ac),
-            (255, 0, PowerSource::Unknown),
-            (255, 255, PowerSource::Unknown),
-            (2, 128, PowerSource::Unknown),
+        for (ac_line, battery_flag, percent, expected) in [
+            (1, 0, 50, PowerSource::Ac),
+            (1, 8, 5, PowerSource::Ac),
+            (1, 128, 255, PowerSource::Ac),
+            (1, 255, 255, PowerSource::Ac),
+            (0, 4, 0, PowerSource::LowBattery),
+            (0, 2, 20, PowerSource::LowBattery),
+            (0, 0, 21, PowerSource::Battery),
+            (0, 1, 100, PowerSource::Battery),
+            (0, 1, 101, PowerSource::UncertainBattery),
+            (0, 128, 255, PowerSource::UncertainBattery),
+            (255, 128, 255, PowerSource::Ac),
+            (255, 0, 50, PowerSource::Unknown),
+            (255, 255, 255, PowerSource::Unknown),
+            (2, 128, 50, PowerSource::Unknown),
         ] {
             assert_eq!(
-                map_source(ac_line, battery_flag),
+                map_source(ac_line, battery_flag, percent),
                 expected,
-                "ACLineStatus {ac_line}, BatteryFlag {battery_flag}"
+                "ACLineStatus {ac_line}, BatteryFlag {battery_flag}, {percent}%"
             );
         }
     }

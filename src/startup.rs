@@ -37,33 +37,7 @@ pub struct Registry {
 
 impl RunKey for Registry {
     fn command(&self) -> Result<Option<String>, u32> {
-        let (key, value) = (wide(RUN), wide(self.value));
-        // Larger than any command this app writes.
-        let mut buffer = [0_u16; 512];
-        let mut size = size_of_val(&buffer) as u32;
-        // SAFETY: both names are NUL-terminated and outlive the call; buffer is
-        // writable for size bytes. The type pointer may be null.
-        let status = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                key.as_ptr(),
-                value.as_ptr(),
-                RRF_RT_REG_SZ,
-                std::ptr::null_mut(),
-                buffer.as_mut_ptr().cast(),
-                &mut size,
-            )
-        };
-        match status {
-            ERROR_SUCCESS => {
-                let text = buffer.split(|unit| *unit == 0).next().unwrap_or_default();
-                Ok(Some(String::from_utf16_lossy(text)))
-            }
-            ERROR_FILE_NOT_FOUND => Ok(None),
-            // Too long to be ours, so any text that differs from ours will do.
-            ERROR_MORE_DATA => Ok(Some(String::new())),
-            code => Err(code),
-        }
+        read_text(RUN, self.value)
     }
 
     /// The format is undocumented: an odd first byte means turned off. Anything
@@ -72,7 +46,7 @@ impl RunKey for Registry {
         let (key, value) = (wide(APPROVED), wide(self.value));
         let mut buffer = [0_u8; 64];
         let mut size = size_of_val(&buffer) as u32;
-        // SAFETY: as in `command`.
+        // SAFETY: as in `read_text`.
         let status = unsafe {
             RegGetValueW(
                 HKEY_CURRENT_USER,
@@ -115,6 +89,37 @@ impl RunKey for Registry {
             ERROR_SUCCESS | ERROR_FILE_NOT_FOUND => Ok(()),
             code => Err(code),
         }
+    }
+}
+
+/// A text of the current user's registry, or none if there is no such value.
+pub fn read_text(key: &str, value: &str) -> Result<Option<String>, u32> {
+    let (key, value) = (wide(key), wide(value));
+    // Larger than any text this app looks for.
+    let mut buffer = [0_u16; 512];
+    let mut size = size_of_val(&buffer) as u32;
+    // SAFETY: both names are NUL-terminated and outlive the call; buffer is
+    // writable for size bytes. The type pointer may be null.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    match status {
+        ERROR_SUCCESS => {
+            let text = buffer.split(|unit| *unit == 0).next().unwrap_or_default();
+            Ok(Some(String::from_utf16_lossy(text)))
+        }
+        ERROR_FILE_NOT_FOUND => Ok(None),
+        // Too long to be ours, so any text that differs from ours will do.
+        ERROR_MORE_DATA => Ok(Some(String::new())),
+        code => Err(code),
     }
 }
 

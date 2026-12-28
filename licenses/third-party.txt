@@ -1,4 +1,4 @@
-Licenses of the libraries in Never Sleep 0.1.0
+Licenses of the libraries in Never Sleep 0.2.0
 
 These packages are part of Rune. Their license is in Rune-LICENSE.txt:
 

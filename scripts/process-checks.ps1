@@ -63,9 +63,12 @@ function StopAll { Running | Stop-Process -Force; Start-Sleep 1 }
 $prefs = Join-Path $root 'never-sleep-windows\prefs.json'
 New-Item -ItemType Directory (Split-Path $prefs) | Out-Null
 $env:RUNE_PREFS_DIR = $root
+# Where downloaded updates would go.
+$localAppData = $env:LOCALAPPDATA
+$env:LOCALAPPDATA = $root
 try {
     Copy-Item $built $exe
-    '{"enabled":true,"display":true}' | Set-Content $prefs -Encoding utf8NoBOM
+    '{"enabled":true,"display":true,"check_updates":false}' | Set-Content $prefs -Encoding utf8NoBOM
     $before = [Native]::Power()
     if ($before -band 2) { throw 'Another app keeps the display on, so the power checks would prove nothing.' }
     $p = Launch '--autostart'; Start-Sleep 4
@@ -87,6 +90,14 @@ try {
     $p = Launch '--autostart'; Start-Sleep 3; $held = [Native]::Power(); StopAll
     Check 'kill releases protection' ($held -eq 3 -and [Native]::Power() -eq $before) "power=$held->$([Native]::Power())"
 
+    # With the display option too: other apps often keep the system awake, which
+    # would hide a missing request, but the display was free at the start.
+    '{"enabled":false,"display":true,"appear_active":true,"check_updates":false}' | Set-Content $prefs -Encoding utf8NoBOM
+    $p = Launch '--autostart'; Start-Sleep 4; $held = [Native]::Power()
+    Check 'Appear active alone keeps the PC awake' ($held -eq 3) "power=$before->$held"
+    Check 'quit releases Appear active' ((Quit $p) -and [Native]::Power() -eq $before) "power=$([Native]::Power())"
+    '{"enabled":true,"display":true,"check_updates":false}' | Set-Content $prefs -Encoding utf8NoBOM
+
     foreach ($starts in @('', ''), @('--autostart', ''), @('', '', '', ''), @('--autostart', '', '', '')) {
         foreach ($delay in 0, 10, 30, 80) {
             foreach ($argument in $starts) { [void](Launch $argument); if ($delay) { Start-Sleep -Milliseconds $delay } }
@@ -106,7 +117,7 @@ try {
         StopAll
     }
 
-    '{"enabled":true,"display":true,"language":"it"}' | Set-Content $prefs -Encoding utf8NoBOM
+    '{"enabled":true,"display":true,"check_updates":false,"language":"it"}' | Set-Content $prefs -Encoding utf8NoBOM
     $original = Get-Content -Raw $prefs
     $lock = [IO.File]::Open($prefs, 'Open', 'ReadWrite', 'None')
     try { $p = Launch '--autostart'; Start-Sleep 4; $locked = [Native]::Power() } finally { $lock.Dispose() }
@@ -116,6 +127,7 @@ try {
 }
 finally {
     Remove-Item Env:RUNE_PREFS_DIR
+    $env:LOCALAPPDATA = $localAppData
     StopAll
     Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue
 }

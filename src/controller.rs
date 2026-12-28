@@ -3,6 +3,7 @@
 //! The window and the notification area share this controller. It knows nothing
 //! about texts or preferences, and preview instances never touch real power.
 
+use crate::activity::Session;
 use crate::power::{self, PowerSource, SleepGuard};
 
 /// A failure, with its Windows error code.
@@ -17,6 +18,12 @@ pub enum Status {
     Off,
     Failed,
     Active,
+    /// Appear active waits for external power: the charge is low or unknown.
+    NeedsPower,
+    /// Appear active waits until the PC is unlocked.
+    Locked,
+    /// Appear active waits until Windows tells whether the PC is locked.
+    LockUnknown,
     Battery,
     Unknown,
 }
@@ -74,9 +81,16 @@ impl PowerBackend for PreviewPower {
 pub struct Controller {
     pub enabled: bool,
     pub display: bool,
+    /// Keeps the PC awake too, also on battery, but only for an open session.
+    pub appear_active: bool,
+    /// The next refresh takes it into account. Appear active needs an open one:
+    /// a locked laptop must not stay on because Windows didn't tell.
+    pub session: Session,
     pub source: PowerSource,
     /// The current power-source or acquisition failure, cleared after recovery.
     pub problem: Option<Problem>,
+    /// The battery reached its limit, and no external power came since.
+    low: bool,
     guard: Option<Box<dyn Assertion>>,
     /// The guard predates a system resume, so Windows may have ended it.
     stale: bool,
@@ -88,8 +102,11 @@ impl Controller {
         let mut controller = Self {
             enabled,
             display,
+            appear_active: false,
+            session: Session::Open,
             source: PowerSource::Unknown,
             problem: None,
+            low: false,
             guard: None,
             stale: false,
             backend,
@@ -110,15 +127,15 @@ impl Controller {
         let before = (self.source, self.active(), self.problem);
         match self.backend.source() {
             Ok(source) => {
-                self.source = source;
+                self.source = self.limited(source);
                 self.problem = None;
                 self.reconcile();
             }
             Err(code) => {
                 self.source = PowerSource::Unknown;
                 self.problem = Some(Problem::Source(code));
-                // Losing reliable AC information must never strand protection
-                // on battery, even if reading the source repeatedly fails.
+                // Losing reliable information must never strand protection on
+                // battery, even if reading the source repeatedly fails.
                 self.guard = None;
             }
         }
@@ -141,41 +158,88 @@ impl Controller {
         self.refresh();
     }
 
+    pub fn set_appear_active(&mut self, value: bool) {
+        self.appear_active = value;
+        self.refresh();
+    }
+
     pub fn active(&self) -> bool {
         self.guard.is_some()
     }
 
+    /// Whether Appear active may work now, with the PC really kept awake.
+    pub fn appears_active(&self) -> bool {
+        self.may_appear() && self.active()
+    }
+
     pub fn status(&self) -> Status {
-        if !self.enabled {
+        use PowerSource::{LowBattery, UncertainBattery, Unknown};
+
+        if !self.enabled && !self.appear_active {
             Status::Off
         } else if self.problem.is_some() {
             Status::Failed
         } else if self.active() {
             Status::Active
-        } else if self.source == PowerSource::Battery {
+        } else if self.appear_active && matches!(self.source, LowBattery | UncertainBattery) {
+            Status::NeedsPower
+        } else if self.appear_active && self.session != Session::Open && self.source != Unknown {
+            if self.session == Session::Closed {
+                Status::Locked
+            } else {
+                Status::LockUnknown
+            }
+        } else if self.source.on_battery() {
             Status::Battery
         } else {
             Status::Unknown
         }
     }
 
+    /// Once the battery reached its limit, only external power ends the pause: a
+    /// charge that moves around the limit must not switch protection on and off.
+    fn limited(&mut self, source: PowerSource) -> PowerSource {
+        match source {
+            PowerSource::Ac => self.low = false,
+            PowerSource::LowBattery => self.low = true,
+            PowerSource::Battery if self.low => return PowerSource::LowBattery,
+            _ => {}
+        }
+        source
+    }
+
+    fn may_appear(&self) -> bool {
+        self.appear_active && self.session == Session::Open && power::may_appear_active(self.source)
+    }
+
+    fn wanted(&self) -> bool {
+        power::should_inhibit(self.enabled, self.source) || self.may_appear()
+    }
+
+    /// On battery Windows may soon end a request for the system alone, and a PC
+    /// with Modern Standby sleeps once its display turns off.
+    fn wants_display(&self) -> bool {
+        self.display || self.source.on_battery()
+    }
+
     fn reconcile(&mut self) {
         let stale = std::mem::take(&mut self.stale);
-        if !power::should_inhibit(self.enabled, self.source) {
+        if !self.wanted() {
             self.guard = None;
             return;
         }
+        let display = self.wants_display();
         let current = self
             .guard
             .as_ref()
-            .is_some_and(|guard| guard.display() == self.display);
+            .is_some_and(|guard| guard.display() == display);
         if current && !stale {
             return;
         }
         // Acquire first so a successful option change doesn't briefly permit
         // sleep. A failure drops the old guard as well: keeping it could leave
         // the display on after the user turned that option off.
-        match self.backend.acquire(self.display) {
+        match self.backend.acquire(display) {
             Ok(guard) => self.guard = Some(guard),
             Err(code) => {
                 self.guard = None;
@@ -379,6 +443,158 @@ mod tests {
         state.borrow_mut().fail_acquire = false;
         assert!(controller.refresh());
         assert!(controller.active());
+    }
+
+    #[test]
+    fn every_combination_follows_the_policy() {
+        use PowerSource::{Ac, Battery, LowBattery, UncertainBattery, Unknown};
+        for bits in 0..24 {
+            let (enabled, appear_active) = (bits & 1 != 0, bits & 2 != 0);
+            let fails = bits & 4 != 0;
+            let session = [Session::Open, Session::Closed, Session::Unknown][bits / 8];
+            for source in [Ac, Battery, LowBattery, UncertainBattery, Unknown] {
+                let (mut controller, state) = fixture();
+                state.borrow_mut().source = Ok(source);
+                state.borrow_mut().fail_acquire = fails;
+                controller.session = session;
+                controller.set_enabled(enabled);
+                controller.set_appear_active(appear_active);
+                let label = format!(
+                    "enabled: {enabled}, appear active: {appear_active}, {source:?}, \
+                     session: {session:?}, fails: {fails}"
+                );
+                let may_appear =
+                    appear_active && session == Session::Open && matches!(source, Ac | Battery);
+                let wanted = may_appear || (enabled && source == Ac);
+                let active = wanted && !fails;
+                assert_eq!(controller.active(), active, "{label}");
+                assert_eq!(controller.appears_active(), may_appear && !fails, "{label}");
+                let status = if !enabled && !appear_active {
+                    Status::Off
+                } else if wanted {
+                    if fails {
+                        Status::Failed
+                    } else {
+                        Status::Active
+                    }
+                } else if source == Unknown {
+                    Status::Unknown
+                } else if appear_active && matches!(source, LowBattery | UncertainBattery) {
+                    Status::NeedsPower
+                } else if appear_active && session == Session::Unknown {
+                    Status::LockUnknown
+                } else if appear_active {
+                    Status::Locked
+                } else {
+                    Status::Battery
+                };
+                assert_eq!(controller.status(), status, "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn unplugging_adds_the_display_without_a_gap() {
+        let (mut controller, state) = fixture();
+        controller.set_appear_active(true);
+        state.borrow_mut().source = Ok(PowerSource::Battery);
+        controller.refresh();
+        assert!(controller.active() && !controller.display);
+        state.borrow_mut().source = Ok(PowerSource::Ac);
+        controller.refresh();
+        assert_eq!(
+            state.borrow().events,
+            [
+                "acquire:false",
+                "acquire:true",
+                "release:false",
+                "acquire:false",
+                "release:true"
+            ]
+        );
+    }
+
+    #[test]
+    fn low_battery_pauses_until_external_power() {
+        let (mut controller, state) = fixture();
+        controller.set_appear_active(true);
+        state.borrow_mut().source = Ok(PowerSource::Battery);
+        controller.refresh();
+        let before = state.borrow().events.len();
+        for source in [
+            PowerSource::LowBattery,
+            PowerSource::Battery,
+            PowerSource::Unknown,
+            PowerSource::Battery,
+            PowerSource::LowBattery,
+        ] {
+            state.borrow_mut().source = Ok(source);
+            controller.refresh();
+            assert!(!controller.active(), "{source:?}");
+        }
+        assert_eq!(controller.status(), Status::NeedsPower);
+        // Not even a failure to read, or the option itself, ends the pause.
+        state.borrow_mut().source = Err(31);
+        controller.refresh();
+        state.borrow_mut().source = Ok(PowerSource::Battery);
+        controller.set_appear_active(false);
+        controller.set_appear_active(true);
+        assert!(!controller.active());
+        assert_eq!(state.borrow().events[before..], ["release:true"]);
+
+        state.borrow_mut().source = Ok(PowerSource::Ac);
+        controller.refresh();
+        assert!(controller.active());
+        state.borrow_mut().source = Ok(PowerSource::Battery);
+        controller.refresh();
+        assert!(controller.active(), "a new start");
+    }
+
+    #[test]
+    fn locking_releases_only_what_appear_active_needs() {
+        let (mut controller, state) = fixture();
+        controller.set_appear_active(true);
+        controller.session = Session::Closed;
+        assert!(controller.refresh());
+        assert!(!controller.active());
+        assert_eq!(controller.status(), Status::Locked);
+        controller.session = Session::Open;
+        assert!(controller.refresh());
+        assert!(controller.appears_active());
+
+        controller.set_enabled(true);
+        controller.session = Session::Closed;
+        controller.refresh();
+        assert!(controller.active() && !controller.appears_active());
+        assert_eq!(
+            state.borrow().events,
+            ["acquire:false", "release:false", "acquire:false"]
+        );
+    }
+
+    #[test]
+    fn resume_on_battery_renews_appear_active() {
+        let (mut controller, state) = fixture();
+        controller.set_appear_active(true);
+        state.borrow_mut().source = Ok(PowerSource::Battery);
+        controller.refresh();
+        let before = state.borrow().events.len();
+        controller.resume();
+        assert!(controller.active());
+        assert_eq!(
+            state.borrow().events[before..],
+            ["acquire:true", "release:true"]
+        );
+    }
+
+    #[test]
+    fn unreadable_source_releases_appear_active() {
+        let (mut controller, state) = fixture();
+        controller.set_appear_active(true);
+        state.borrow_mut().source = Err(31);
+        controller.refresh();
+        assert!(!controller.active() && controller.appear_active);
+        assert_eq!(controller.status(), Status::Failed);
     }
 
     #[test]

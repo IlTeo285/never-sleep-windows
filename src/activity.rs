@@ -9,8 +9,8 @@
 
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError};
 use windows_sys::Win32::System::RemoteDesktop::{
-    WTS_CONNECTSTATE_CLASS, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTSActive, WTSFreeMemory,
-    WTSINFOEXW, WTSQuerySessionInformationW, WTSSessionInfoEx,
+    WTS_CONNECTSTATE_CLASS, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK,
+    WTSActive, WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW, WTSSessionInfoEx,
 };
 use windows_sys::Win32::System::StationsAndDesktops::{
     CloseDesktop, DESKTOP_READOBJECTS, OpenInputDesktop,
@@ -35,10 +35,20 @@ const SETTLE: u32 = 1_000;
 /// How many attempts in a row must fail before the user hears about it.
 const FAILURES: u32 = 3;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Session {
+    Open,
+    /// Locked or disconnected.
+    Closed,
+    /// Windows doesn't tell.
+    Unknown,
+}
+
 pub trait ActivityBackend {
     fn now(&self) -> u32;
     /// When the last input came, or none if Windows won't tell.
     fn last_input(&self) -> Option<u32>;
+    fn session(&self) -> Session;
     /// Whether someone could use the PC now.
     fn usable(&self) -> bool;
     fn send(&mut self);
@@ -76,6 +86,8 @@ impl Activity {
     /// one before. Returns whether `failing` changed.
     pub fn update(&mut self, allowed: bool) -> bool {
         if !allowed {
+            // A pause, not a failure: nobody will look at the last effect.
+            self.unverified = None;
             return false;
         }
         // Before the current time, so that it is never the later one.
@@ -109,6 +121,12 @@ impl Activity {
             }
         }
         before != self.failing()
+    }
+
+    /// A screen saver or an administrator prompt doesn't close the session, and
+    /// only pauses the movement.
+    pub fn session(&self) -> Session {
+        self.backend.session()
     }
 
     /// Whether several attempts in a row had no effect.
@@ -149,8 +167,16 @@ impl ActivityBackend for NativeActivity {
         read.then_some(info.dwTime)
     }
 
+    fn session(&self) -> Session {
+        session_state(query_session())
+    }
+
     fn usable(&self) -> bool {
-        usable(session(), input_desktop_error(), screen_saver_running())
+        usable(
+            query_session(),
+            input_desktop_error(),
+            screen_saver_running(),
+        )
     }
 
     fn send(&mut self) {
@@ -176,7 +202,7 @@ fn movement() -> INPUT {
 }
 
 /// The state of this process's session and its lock flags, if Windows tells.
-fn session() -> Option<(WTS_CONNECTSTATE_CLASS, i32)> {
+fn query_session() -> Option<(WTS_CONNECTSTATE_CLASS, i32)> {
     let mut buffer = std::ptr::null_mut();
     let mut size = 0_u32;
     // SAFETY: a null server means this PC, and both results are writable.
@@ -239,9 +265,19 @@ fn usable(
 ) -> bool {
     !screen_saver
         && desktop_error != Some(ERROR_ACCESS_DENIED)
-        && session.is_none_or(|(state, flags)| {
-            state == WTSActive && flags as u32 != WTS_SESSIONSTATE_LOCK
-        })
+        && session_state(session) != Session::Closed
+}
+
+fn session_state(session: Option<(WTS_CONNECTSTATE_CLASS, i32)>) -> Session {
+    match session {
+        None => Session::Unknown,
+        Some((state, _)) if state != WTSActive => Session::Closed,
+        Some((_, flags)) => match flags as u32 {
+            WTS_SESSIONSTATE_LOCK => Session::Closed,
+            WTS_SESSIONSTATE_UNLOCK => Session::Open,
+            _ => Session::Unknown,
+        },
+    }
 }
 
 struct PreviewActivity;
@@ -253,6 +289,10 @@ impl ActivityBackend for PreviewActivity {
 
     fn last_input(&self) -> Option<u32> {
         Some(0)
+    }
+
+    fn session(&self) -> Session {
+        Session::Open
     }
 
     fn usable(&self) -> bool {
@@ -268,14 +308,17 @@ pub mod fake {
     use std::cell::Cell;
     use std::rc::Rc;
 
-    use super::ActivityBackend;
+    use super::{ActivityBackend, Session};
 
     #[derive(Default)]
     pub struct Desk {
         pub now: Cell<u32>,
         pub input: Cell<u32>,
-        /// Locked, for example.
+        /// A screen saver runs, for example.
         pub paused: Cell<bool>,
+        pub locked: Cell<bool>,
+        /// Windows doesn't tell whether it is locked.
+        pub untold: Cell<bool>,
         /// Windows ignores what is sent.
         pub stuck: Cell<bool>,
         pub sends: Cell<u32>,
@@ -290,8 +333,16 @@ pub mod fake {
             Some(self.input.get())
         }
 
+        fn session(&self) -> Session {
+            match (self.untold.get(), self.locked.get()) {
+                (true, _) => Session::Unknown,
+                (false, true) => Session::Closed,
+                (false, false) => Session::Open,
+            }
+        }
+
         fn usable(&self) -> bool {
-            !self.paused.get()
+            !self.paused.get() && !self.locked.get()
         }
 
         fn send(&mut self) {
@@ -309,7 +360,7 @@ mod tests {
     use std::time::Duration;
 
     use windows_sys::Win32::Foundation::{ERROR_NOT_ENOUGH_MEMORY, POINT};
-    use windows_sys::Win32::System::RemoteDesktop::{WTS_SESSIONSTATE_UNLOCK, WTSDisconnected};
+    use windows_sys::Win32::System::RemoteDesktop::WTSDisconnected;
     use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
     use super::fake::Desk;
@@ -471,7 +522,7 @@ mod tests {
         at(&mut activity, &desk, 600_000);
         assert_eq!(desk.sends.get(), 1, "goes on by itself");
 
-        // Locked between an attempt and the look at its effect.
+        // Paused between an attempt and the look at its effect.
         let (mut activity, desk) = fixture();
         desk.stuck.set(true);
         at(&mut activity, &desk, 50_000);
@@ -480,6 +531,36 @@ mod tests {
         desk.paused.set(false);
         at(&mut activity, &desk, 54_000);
         assert_eq!((desk.sends.get(), activity.failures), (1, 0));
+
+        // The same when the app itself stops asking for a while.
+        let (mut activity, desk) = fixture();
+        desk.stuck.set(true);
+        at(&mut activity, &desk, 50_000);
+        desk.now.set(52_000);
+        activity.update(false);
+        at(&mut activity, &desk, 54_000);
+        assert_eq!((desk.sends.get(), activity.failures), (1, 0));
+    }
+
+    #[test]
+    fn only_a_known_session_counts_as_open() {
+        let locked = WTS_SESSIONSTATE_LOCK as i32;
+        let unlocked = WTS_SESSIONSTATE_UNLOCK as i32;
+        for (session, expected) in [
+            (Some((WTSActive, unlocked)), Session::Open),
+            (Some((WTSActive, locked)), Session::Closed),
+            (Some((WTSDisconnected, unlocked)), Session::Closed),
+            (Some((WTSDisconnected, -1)), Session::Closed),
+            (Some((WTSActive, -1)), Session::Unknown),
+            (None, Session::Unknown),
+        ] {
+            assert_eq!(session_state(session), expected, "{session:?}");
+        }
+        let (activity, desk) = fixture();
+        desk.paused.set(true);
+        assert_eq!(activity.session(), Session::Open, "not a lock");
+        desk.locked.set(true);
+        assert_eq!(activity.session(), Session::Closed);
     }
 
     #[test]
@@ -530,8 +611,8 @@ mod tests {
     #[ignore = "sends one real mouse movement of zero pixels; run explicitly"]
     fn native_movement_resets_idle_time_and_keeps_the_pointer() {
         let mut native = NativeActivity;
-        // Unknown counts as usable, so a query that always fails would hide.
-        assert!(session().is_some(), "Windows tells the session state");
+        // Otherwise Appear active would never start on this PC.
+        assert_eq!(native.session(), Session::Open, "Windows tells the state");
         assert!(native.usable(), "unlock the PC and stop the screen saver");
         let (input, position) = (native.last_input().unwrap(), pointer());
         std::thread::sleep(Duration::from_millis(200));
