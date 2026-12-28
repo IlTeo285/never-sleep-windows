@@ -14,6 +14,7 @@
 
 <p align="center">
   <a href="https://github.com/IlTeo285/never-sleep-windows/releases/latest"><b>Download for Windows 11</b></a> ·
+  <a href="https://ilteo285.github.io/never-sleep-windows/">Website</a> ·
   <a href="docs/guide.md">User guide</a> ·
   <a href="docs/development.md">Development</a> ·
   <a href="https://github.com/nearbycoder/never-sleep">The Mac original</a>

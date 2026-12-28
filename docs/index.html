@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Never Sleep for Windows: keeps your PC awake while it's plugged in</title>
+<meta name="description" content="A small, free and open source app that keeps your Windows 11 PC awake while it's plugged in, and steps aside on battery.">
+<link rel="canonical" href="https://ilteo285.github.io/never-sleep-windows/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Never Sleep for Windows">
+<meta property="og:description" content="Keeps your PC awake while it's plugged in. Steps aside when it isn't. Free and open source.">
+<meta property="og:url" content="https://ilteo285.github.io/never-sleep-windows/">
+<meta property="og:image" content="https://ilteo285.github.io/never-sleep-windows/images/hero.png">
+<meta property="og:image:alt" content="The Never Sleep window in dark and light">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" type="image/png" href="images/icon.png">
+<style>
+:root {
+  --bg: #f6f5f3; --text: #1b1b1d; --muted: #5a5a60; --line: #d9d7d2; --control-line: #83817c;
+  --accent: #ffab1f; --accent-hover: #ffbd4d; --on-accent: #1b1300; --link: #8a4b00; --glow: rgb(255 160 20 / .5);
+  --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 24px; --s6: 32px; --s7: 48px; --s8: 64px; --s9: 96px;
+  --small: .875rem; --body: 1.0625rem; --lead: 1.25rem; --title: 1.25rem; --heading: clamp(1.75rem, 4vw, 2.25rem); --display: clamp(2.75rem, 7vw, 4.75rem);
+  --radius: 10px; --quick: 150ms; --slow: 350ms;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #131315; --text: #f4f3f1; --muted: #aeacb2; --line: #303034; --control-line: #77757c; --link: #ffbd4d; --glow: rgb(255 153 0 / .34); }
+}
+* { box-sizing: border-box; margin: 0; }
+html { scroll-behavior: smooth; }
+body { background: var(--bg); color: var(--text); font: 400 var(--body)/1.55 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; overflow-x: clip; }
+img { display: block; max-width: 100%; height: auto; }
+a { color: var(--link); text-underline-offset: .2em; }
+a:hover { text-decoration-thickness: 2px; }
+:focus-visible { outline: 3px solid var(--link); outline-offset: 3px; border-radius: 4px; }
+h1, h2, h3, strong { font-weight: 600; }
+h1, h2 { font-family: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; letter-spacing: -.02em; text-wrap: balance; }
+h1 { font-size: var(--display); line-height: 1.05; }
+h2 { font-size: var(--heading); line-height: 1.15; }
+h3 { font-size: var(--title); line-height: 1.3; }
+.wrap { width: min(1120px, 100% - 2 * var(--s5)); margin-inline: auto; }
+.muted { color: var(--muted); }
+.small { font-size: var(--small); }
+.skip { position: absolute; left: var(--s4); top: -100px; background: var(--bg); padding: var(--s3); z-index: 1; }
+.skip:focus { top: var(--s2); }
+
+header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s2) var(--s5); padding-block: var(--s5); }
+.brand { display: flex; align-items: center; gap: var(--s3); font-weight: 600; color: inherit; text-decoration: none; }
+nav { display: flex; flex-wrap: wrap; gap: 0 var(--s5); }
+nav a { color: inherit; text-decoration: none; padding-block: var(--s3); }
+nav a:hover { text-decoration: underline; }
+
+.hero { display: grid; grid-template-columns: 1.15fr 1fr; gap: var(--s8); align-items: center; padding-block: var(--s6) var(--s9); }
+.pitch { display: grid; gap: var(--s5); justify-items: start; }
+.pitch .lead { font-size: var(--lead); max-width: 31em; }
+.button { display: inline-flex; align-items: center; min-height: 48px; padding: var(--s3) var(--s5); border: 1px solid transparent; border-radius: var(--radius); font: inherit; font-weight: 600; text-decoration: none; cursor: pointer; transition: background var(--quick); }
+.primary { background: var(--accent); color: var(--on-accent); }
+.primary:hover { background: var(--accent-hover); }
+.primary:active, .plug:active { transform: translateY(1px); }
+.plug { background: var(--bg); color: var(--text); border-color: var(--control-line); min-height: 44px; }
+.plug:hover { border-color: var(--text); }
+
+.preview { display: grid; justify-items: center; gap: var(--s4); position: relative; isolation: isolate; }
+.preview::before { content: ""; position: absolute; z-index: -1; inset: -20% -35%; background: radial-gradient(closest-side, var(--glow), transparent); transition: opacity var(--slow); pointer-events: none; }
+.preview.unplugged::before { opacity: 0; }
+.preview img { width: 380px; border-radius: var(--radius); border: 1px solid var(--line); }
+.preview .battery, .preview.unplugged .power { display: none; }
+.preview.unplugged .battery { display: block; }
+
+section { padding-block: var(--s8); border-top: 1px solid var(--line); }
+.split { display: grid; grid-template-columns: 1fr 2fr; gap: var(--s6) var(--s8); }
+.split > div:first-child { display: grid; gap: var(--s4); align-content: start; }
+.rows { display: grid; gap: var(--s5); }
+.rows > div { display: grid; grid-template-columns: 13em 1fr; gap: var(--s1) var(--s5); }
+.rows > div + div { border-top: 1px solid var(--line); padding-top: var(--s5); }
+.prose { display: grid; gap: var(--s4); max-width: 38em; }
+details { border-bottom: 1px solid var(--line); }
+details:first-child { border-top: 1px solid var(--line); }
+summary { padding-block: var(--s4); font-weight: 600; cursor: pointer; }
+summary:hover { color: var(--link); }
+details p { padding-bottom: var(--s5); max-width: 38em; color: var(--muted); }
+code { font-family: "Cascadia Mono", Consolas, monospace; font-size: .92em; overflow-wrap: anywhere; }
+.last { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s5); }
+footer { border-top: 1px solid var(--line); padding-block: var(--s5) var(--s7); display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--s3) var(--s5); }
+
+@media (max-width: 860px) {
+  .hero, .split { grid-template-columns: 1fr; }
+  .hero { gap: var(--s7); padding-block: var(--s5) var(--s8); }
+  .preview::before { inset: -10%; }
+}
+@media (max-width: 560px) { .rows > div { grid-template-columns: 1fr; } }
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } * { transition: none !important; } }
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="wrap">
+  <a class="brand" href="./"><img src="images/icon.png" width="36" height="36" alt="">Never Sleep for Windows</a>
+  <nav aria-label="Main">
+    <a href="#options">Options</a>
+    <a href="#questions">Questions</a>
+    <a href="https://github.com/IlTeo285/never-sleep-windows">GitHub</a>
+  </nav>
+</header>
+
+<main id="main">
+  <div class="hero wrap">
+    <div class="pitch">
+      <h1>Plugged in.<br>Wide awake.</h1>
+      <p class="lead">Never Sleep keeps your PC running through the long build, the big download and the overnight render. Pull the plug, and it steps aside to save your battery.</p>
+      <a class="button primary" href="https://github.com/IlTeo285/never-sleep-windows/releases/latest">Download for Windows 11</a>
+      <p class="small muted">Free and open source. For x64 PCs. No administrator rights needed.<br>The installer isn't code-signed yet, so Windows SmartScreen may warn you.</p>
+    </div>
+    <div class="preview" id="preview">
+      <picture class="power">
+        <source srcset="images/active-dark.png" media="(prefers-color-scheme: dark)">
+        <img src="images/active-light.png" width="920" height="1440" alt="The Never Sleep window. Status: Keeping your PC awake, power adapter connected.">
+      </picture>
+      <picture class="battery">
+        <source srcset="images/battery-dark.png" media="(prefers-color-scheme: dark)">
+        <img src="images/battery-light.png" width="920" height="1440" alt="The Never Sleep window. Status: Ready when you plug in, running on battery.">
+      </picture>
+      <button class="button plug" id="plug" type="button" hidden>Pull the plug</button>
+      <p class="small muted" id="state" role="status">Plugged in: your PC stays awake.</p>
+    </div>
+  </div>
+
+  <section id="options" aria-labelledby="options-title">
+    <div class="wrap split">
+      <div>
+        <h2 id="options-title">Five switches. That's the whole app.</h2>
+        <p class="muted">Set it once and close the window. It keeps running in the notification area: a sun means your PC is being kept awake, an empty ring means it isn't.</p>
+      </div>
+      <div class="rows">
+        <div><h3>Keep awake on power</h3><p>Prevents automatic sleep while you're plugged in. Pauses on battery and resumes when you reconnect.</p></div>
+        <div><h3>Keep display awake</h3><p>Keeps the screen on too, while your PC is being kept awake.</p></div>
+        <div><h3>Appear active</h3><p>Helps chat apps keep showing you as available. It's off by default, and <a href="#appear-active">worth reading about first</a>.</p></div>
+        <div><h3>Start with Windows</h3><p>Opens quietly in the notification area when you sign in.</p></div>
+        <div><h3>Show in taskbar</h3><p>Turn it off to use only the notification area.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="appear-active" aria-labelledby="active-title">
+    <div class="wrap split">
+      <div><h2 id="active-title">Before you turn on Appear active</h2></div>
+      <div class="prose">
+        <p>After about 50 seconds without input, it sends Windows a mouse movement of zero pixels. No key presses, and your pointer stays where it is.</p>
+        <p><strong>Windows counts that as activity, so your PC may not lock by itself.</strong> Press Windows+L when you walk away. On a work PC, check that your company allows it.</p>
+        <p class="muted">An "available" status isn't guaranteed, and it hasn't been confirmed with Teams yet. If you try it, <a href="https://github.com/IlTeo285/never-sleep-windows/issues">tell us how it went</a>.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="questions" aria-labelledby="questions-title">
+    <div class="wrap split">
+      <div><h2 id="questions-title">Good questions</h2></div>
+      <div>
+        <details><summary>Does it change my power settings?</summary><p>No. It asks Windows to stay awake with a power request, and releases it when you unplug, turn it off or quit. If the app crashes, Windows releases it. You can see the request by running <code>powercfg /requests</code> as administrator.</p></details>
+        <details><summary>Can I still put my PC to sleep?</summary><p>Yes. Choosing Sleep, shutting down and pressing the power button always work.</p></details>
+        <details><summary>What happens when I close a laptop's lid?</summary><p>Whatever Windows is set to do. Never Sleep doesn't change it.</p></details>
+        <details><summary>Does it collect any data?</summary><p>No. There is no account and no telemetry, and your settings stay on your PC.</p></details>
+        <details><summary>How well tested is it?</summary><p>It's an early release, developed on a desktop PC. Laptops, battery changes, Modern Standby and UPS units have only been covered by simulated tests, so reports from real ones are very welcome. Windows 10 and ARM64 aren't supported. The <a href="https://github.com/IlTeo285/never-sleep-windows/blob/main/docs/guide.md">user guide</a> lists every known limit.</p></details>
+      </div>
+    </div>
+  </section>
+
+  <section aria-labelledby="thanks-title">
+    <div class="wrap split">
+      <div><h2 id="thanks-title">It started on a Mac</h2></div>
+      <div class="prose">
+        <p><a href="https://nearbycoder.github.io/never-sleep/">Never Sleep for Mac</a>, by <a href="https://github.com/nearbycoder">Josh Hamilton</a>, is the original. The idea, the power policy, the window design and the glowing icon all come from there. Thank you, Josh. If you use a Mac, get his.</p>
+        <p>The window is drawn with <a href="https://github.com/anomalyco/rune">Rune</a>, the Rust UI framework by Anomaly.</p>
+        <p class="muted">This Windows version is unofficial and independent. It isn't affiliated with or endorsed by either project.</p>
+      </div>
+    </div>
+  </section>
+
+  <section aria-labelledby="last-title">
+    <div class="wrap last">
+      <h2 id="last-title">Let your PC finish the job.</h2>
+      <a class="button primary" href="https://github.com/IlTeo285/never-sleep-windows/releases/latest">Download for Windows 11</a>
+    </div>
+  </section>
+</main>
+
+<footer class="wrap small muted">
+  <span>Free and open source, under the MIT license.</span>
+  <span><a href="https://github.com/IlTeo285/never-sleep-windows">Source code</a> · <a href="https://github.com/IlTeo285/never-sleep-windows/blob/main/docs/guide.md">User guide</a> · <a href="https://github.com/IlTeo285/never-sleep-windows/issues">Report a problem</a></span>
+</footer>
+
+<script>
+const preview = document.getElementById('preview');
+const plug = document.getElementById('plug');
+plug.hidden = false;
+plug.addEventListener('click', () => {
+  const unplugged = preview.classList.toggle('unplugged');
+  plug.textContent = unplugged ? 'Plug back in' : 'Pull the plug';
+  document.getElementById('state').textContent = unplugged ? 'On battery: Windows can sleep as usual.' : 'Plugged in: your PC stays awake.';
+});
+</script>
+</body>
+</html>

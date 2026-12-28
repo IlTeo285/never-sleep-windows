@@ -85,6 +85,10 @@ Rune is pre-release; its Git revision and the dependency lockfile are pinned for
 
 The screenshots in `docs/images` come from the scenes above, in a debug build, with `--scale 2`. `hero.png` combines two of them.
 
+## Website
+
+`docs/index.html` is the project's website, published by GitHub Pages from the `docs` folder of `main`. See [DESIGN.md](../DESIGN.md) for its design rules.
+
 ## Licenses
 
 `licenses/dependencies.txt` lists every dependency with its license. `scripts/build-installer.ps1` writes `licenses/third-party.txt` with their license texts. A few packages are published without one: their texts are in `licenses/upstream`, taken from each project's repository, and the script stops if a new one is missing.
