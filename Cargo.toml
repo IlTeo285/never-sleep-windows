@@ -1,0 +1,37 @@
+[package]
+name = "never-sleep"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.1"
+description = "Keep your PC awake while connected to power."
+license = "MIT"
+repository = "https://github.com/IlTeo285/never-sleep-windows"
+publish = false
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "a82183884c9b86186c97ffcc5aa587632592b84a", default-features = false, features = ["accessibility"] }
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
+windows-sys = { version = "0.61.2", features = [
+  "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security",
+  "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_Registry",
+  "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops",
+  "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging"] }
+
+# Cargo doesn't inherit a dependency's patches. These mirror Rune's root
+# `[patch.crates-io]` table and must use the same rev as `rune` above. When
+# bumping Rune, re-check its root Cargo.toml for added or removed entries.
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "a82183884c9b86186c97ffcc5aa587632592b84a" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "a82183884c9b86186c97ffcc5aa587632592b84a" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "a82183884c9b86186c97ffcc5aa587632592b84a" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "a82183884c9b86186c97ffcc5aa587632592b84a" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "a82183884c9b86186c97ffcc5aa587632592b84a" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "a82183884c9b86186c97ffcc5aa587632592b84a" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "a82183884c9b86186c97ffcc5aa587632592b84a" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "a82183884c9b86186c97ffcc5aa587632592b84a" }
+
+[profile.release]
+lto = "thin"
+strip = true
